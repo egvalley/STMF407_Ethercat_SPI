@@ -113,6 +113,8 @@ EtherCAT 主站 ──EtherCAT── LAN9252 ──SPI1── STM32F407 ──CA
 
 ## 5. 引脚（原理图 V3.1）
 
+原理图：[Documents/EtherCAT开发板原理图V3.1.pdf](Documents/EtherCAT开发板原理图V3.1.pdf)
+
 | 信号 | LAN9252 | STM32 | 配置 |
 |---|---|---|---|
 | SPI SCK / MISO / MOSI | 19 / 13 / 17 | PA5 / PA6 / PA7 | SPI1，模式 0，10.5 MHz |
@@ -192,6 +194,7 @@ App/
     motor_protocol.c/.h 帧格式（占位）
 Core/, Drivers/, USB_DEVICE/, cmake/   CubeMX 生成；Core/Src/main.c 只在 USER CODE 段调用 App_Init() / App_Run()
 Middlewares/SOES-3.2.1/                SOES 源码（未修改）
+Documents/                             板子原理图 V3.1（PDF）
 ```
 
 CubeMX 配置以 `Ethercat_SPI.ioc` 为准，重新生成代码不会覆盖 `App/` 和 USER CODE 段。
