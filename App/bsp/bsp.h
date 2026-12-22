@@ -27,6 +27,8 @@
 
 #include <stdint.h>
 
+#include "errorcode.h"
+
 /**
 *********************************************************************************************************
 *                                         FUNCTION PROTOTYPES
@@ -36,18 +38,21 @@
 /**
 *********************************************************************************************************
 * @brief SPI1读写LAN9252，一次调用占用一个完整的CS低电平
-* @note  1kHz任务和SM2中断共用SPI1，任务侧调用前须先关中断，见esc_hw_lan9252.c的ESC_read
+* @note  esc_hw.c自己收发SPI，现在没有调用这两个函数
+*        本函数不关中断；如果任务和中断都访问SPI1，调用前须先进临界区，见esc_hw.c的Esc_ReadCsr
 * @param addr LAN9252系统寄存器或FIFO地址，见esc_hw.h
-* @param len  字节数，32位寄存器固定4，FIFO为4的倍数
+* @param len  字节数，不能为0，32位寄存器固定4，FIFO为4的倍数且不超过32
+* @return ERR_FAILURE HAL收发出错，读到的数据无效
 *********************************************************************************************************
 */
-void BspSpi_EscWrite(uint16_t addr, const void *buf, uint16_t len);
-void BspSpi_EscRead(uint16_t addr, void *buf, uint16_t len);
+ErrorCode BspSpi_EscWrite(uint16_t addr, const void *buf, uint16_t len);
+ErrorCode BspSpi_EscRead(uint16_t addr, void *buf, uint16_t len);
 
 /**
 *********************************************************************************************************
-* @brief 以下为__weak空实现，由ecat_app.c重写
+* @brief 以下为__weak空实现，改回中断方式时由ecat_app.c重写
 * @note  Sm2由LAN9252的IRQ引脚触发(EXTI0)，Sync0由SYNC0引脚触发(EXTI3)
+*        现在是轮询方式，EcatApp_Init()里关掉了这两个中断，不会进来
 *********************************************************************************************************
 */
 void EcatApp_Sm2CallBack(void);
