@@ -201,15 +201,15 @@ const _objd SDO1C13[] = {
     {0x00, DTYPE_UNSIGNED8, 8, ATYPE_RO, acName1C13_00, 1, NULL},
     {0x01, DTYPE_UNSIGNED16, 16, ATYPE_RO, acName1C13_01, 0x1A00, NULL},
 };
-// 同步方式固定为2(DC SYNC0)，周期在进SAFEOP时由ecat_app.c填写
+// 同步方式固定为0(自由运行)，与周期有关的条目都是0
 const _objd SDO1C32[] = {
     {0x00, DTYPE_UNSIGNED8, 8, ATYPE_RO, acName1C3x_00, 0x20, NULL},
-    {0x01, DTYPE_UNSIGNED16, 16, ATYPE_RO, acName1C3x_01, 2, &Obj.SyncMgrOut.SyncMode},
+    {0x01, DTYPE_UNSIGNED16, 16, ATYPE_RO, acName1C3x_01, 0, &Obj.SyncMgrOut.SyncMode},
     {0x02, DTYPE_UNSIGNED32, 32, ATYPE_RO, acName1C3x_02, 0, &Obj.SyncMgrOut.CycleTime},
     {0x03, DTYPE_UNSIGNED32, 32, ATYPE_RO, acName1C3x_03, 0, &Obj.SyncMgrOut.ShiftTime},
-    {0x04, DTYPE_UNSIGNED16, 16, ATYPE_RO, acName1C3x_04, SYNCTYPE_SUPPORT_DCSYNC0, &Obj.SyncMgrOut.SyncModesSupported},
-    {0x05, DTYPE_UNSIGNED32, 32, ATYPE_RO, acName1C3x_05, APP_DC_CYCLE_MIN_NS, &Obj.SyncMgrOut.MinCycleTime},
-    {0x06, DTYPE_UNSIGNED32, 32, ATYPE_RO, acName1C3x_06, APP_DC_OUT_COPY_NS, &Obj.SyncMgrOut.CalcCopyTime},
+    {0x04, DTYPE_UNSIGNED16, 16, ATYPE_RO, acName1C3x_04, SYNCTYPE_SUPPORT_FREERUN, &Obj.SyncMgrOut.SyncModesSupported},
+    {0x05, DTYPE_UNSIGNED32, 32, ATYPE_RO, acName1C3x_05, 0, &Obj.SyncMgrOut.MinCycleTime},
+    {0x06, DTYPE_UNSIGNED32, 32, ATYPE_RO, acName1C3x_06, 0, &Obj.SyncMgrOut.CalcCopyTime},
     {0x07, DTYPE_UNSIGNED32, 32, ATYPE_RO, acName1C3x_07, 0, &Obj.SyncMgrOut.MinDelayTime},
     {0x08, DTYPE_UNSIGNED16, 16, ATYPE_RW, acName1C3x_08, 0, &Obj.SyncMgrOut.GetCycleTime},
     {0x09, DTYPE_UNSIGNED32, 32, ATYPE_RO, acName1C3x_09, 0, &Obj.SyncMgrOut.DelayTime},
@@ -220,12 +220,12 @@ const _objd SDO1C32[] = {
 };
 const _objd SDO1C33[] = {
     {0x00, DTYPE_UNSIGNED8, 8, ATYPE_RO, acName1C3x_00, 0x20, NULL},
-    {0x01, DTYPE_UNSIGNED16, 16, ATYPE_RO, acName1C3x_01, 2, &Obj.SyncMgrIn.SyncMode},
+    {0x01, DTYPE_UNSIGNED16, 16, ATYPE_RO, acName1C3x_01, 0, &Obj.SyncMgrIn.SyncMode},
     {0x02, DTYPE_UNSIGNED32, 32, ATYPE_RO, acName1C3x_02, 0, &Obj.SyncMgrIn.CycleTime},
     {0x03, DTYPE_UNSIGNED32, 32, ATYPE_RO, acName1C3x_03, 0, &Obj.SyncMgrIn.ShiftTime},
-    {0x04, DTYPE_UNSIGNED16, 16, ATYPE_RO, acName1C3x_04, SYNCTYPE_SUPPORT_DCSYNC0, &Obj.SyncMgrIn.SyncModesSupported},
-    {0x05, DTYPE_UNSIGNED32, 32, ATYPE_RO, acName1C3x_05, APP_DC_CYCLE_MIN_NS, &Obj.SyncMgrIn.MinCycleTime},
-    {0x06, DTYPE_UNSIGNED32, 32, ATYPE_RO, acName1C3x_06, APP_DC_IN_COPY_NS, &Obj.SyncMgrIn.CalcCopyTime},
+    {0x04, DTYPE_UNSIGNED16, 16, ATYPE_RO, acName1C3x_04, SYNCTYPE_SUPPORT_FREERUN, &Obj.SyncMgrIn.SyncModesSupported},
+    {0x05, DTYPE_UNSIGNED32, 32, ATYPE_RO, acName1C3x_05, 0, &Obj.SyncMgrIn.MinCycleTime},
+    {0x06, DTYPE_UNSIGNED32, 32, ATYPE_RO, acName1C3x_06, 0, &Obj.SyncMgrIn.CalcCopyTime},
     {0x07, DTYPE_UNSIGNED32, 32, ATYPE_RO, acName1C3x_07, 0, &Obj.SyncMgrIn.MinDelayTime},
     {0x08, DTYPE_UNSIGNED16, 16, ATYPE_RW, acName1C3x_08, 0, &Obj.SyncMgrIn.GetCycleTime},
     {0x09, DTYPE_UNSIGNED32, 32, ATYPE_RO, acName1C3x_09, 0, &Obj.SyncMgrIn.DelayTime},

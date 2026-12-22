@@ -62,7 +62,7 @@ void RTOS_Freq1kHzTask(void *argument)
 {
     (void)argument;
 
-    // step1: 复位并检查LAN9252，芯片无应答也继续往下走，由1kHz回调定期重试
+    // step1: 启动LAN9252和协议栈，芯片无应答时停在里面定期重试
     EcatApp_Init();
 
     // step2: 按1ms绝对周期维护EtherCAT协议栈，再刷新指示灯

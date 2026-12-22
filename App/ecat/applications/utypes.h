@@ -50,7 +50,7 @@
 *********************************************************************************************************
 */
 typedef struct EcatMotorCmd_ {
-    // :01 目标状态，83扭矩 84MIT 85速度 86位置，其余值一律按失能处理，数值见motor_service.h的MotorStateType
+    // :01 目标状态，83扭矩 84MIT 85速度 86位置，其余值一律按失能处理
     uint16_t TargetState;
     // :02 控制字，ECAT_MOTOR_CW_xxx
     uint16_t ControlWord;
@@ -68,13 +68,13 @@ typedef struct EcatMotorCmd_ {
 
 /**
 *********************************************************************************************************
-* @brief 电机反馈，0x6000，TxPDO 0x1A00，同一个SYNC0时刻采样，物理量都是减速箱出端
+* @brief 电机反馈，0x6000，TxPDO 0x1A00，物理量都是减速箱出端
 *********************************************************************************************************
 */
 typedef struct EcatMotorFb_ {
-    // :01 当前状态，数值见motor_service.h的MotorStateType
+    // :01 当前状态，83~86同TargetState，100失能
     uint16_t MotorState;
-    // :02 SYNC0计数，每次采样+1，主站可用来判断反馈是否更新
+    // :02 反馈刷新计数，每次写TxPDO前+1，主站可用来判断反馈是否更新；名字沿用原来的DC方式
     uint16_t Sync0Counter;
     // :03 错误字，bit0~bit3内环，bit4~bit7外环
     uint32_t MotorError;
@@ -92,7 +92,7 @@ typedef struct EcatMotorFb_ {
 *********************************************************************************************************
 */
 typedef struct EcatSyncMgrParam_ {
-    // :01 同步方式，本从站固定为2，即DC SYNC0
+    // :01 同步方式，本从站固定为0，即自由运行
     uint16_t SyncMode;
     // :02 周期 [ns]
     uint32_t CycleTime;

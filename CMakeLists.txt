@@ -47,13 +47,12 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
     App/app_main.c
     App/bsp/bsp.c
-    App/ecat/ecat_app.c
+    App/ecat/applications/ecat_app.c
+    App/ecat/applications/objectlist.c
     App/ecat/hal/esc_hw.c
-    App/ecat/objectlist.c
-    App/motor/motor_service.c
     App/rtos/rtos_app_service.c
 
-    # SOES 3.2.1 EtherCAT slave stack (FoE/EoE off, see App/ecat/ecat_options.h)
+    # SOES 3.2.1 EtherCAT slave stack (FoE/EoE off, see App/ecat/applications/ecat_options.h)
     Middlewares/SOES-3.2.1/soes/ecat_slv.c
     Middlewares/SOES-3.2.1/soes/esc.c
     Middlewares/SOES-3.2.1/soes/esc_coe.c
@@ -64,9 +63,8 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined include paths
     App
     App/bsp
-    App/ecat
+    App/ecat/applications
     App/ecat/hal
-    App/motor
     App/rtos
     App/utils
     Middlewares/SOES-3.2.1/soes
