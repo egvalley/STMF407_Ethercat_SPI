@@ -82,7 +82,7 @@ EtherCAT 主站 ──EtherCAT── LAN9252 ──SPI1── STM32F407
 1. 在 `cb_set_outputs()` 里把 `Obj.MotorCmd` 交给驱动，先检查浮点数是否为 NaN / Inf；
 2. 在 `cb_get_inputs()` 里换成驱动的真实反馈；
 3. **必须填 `esc_cfg.safeoutput_override`**，在里面让电机失能，否则掉出 OP 后电机会保持最后的设定值；
-4. `bsp.c` 的 `__assert_func()` 和 `main.c` 的 `Error_Handler()` 会关总中断并停住，要在里面先关 PWM。
+4. `main.c` 的 `Error_Handler()` 会关总中断并停住，要在里面先关 PWM；SOES 的 `assert` 失败时走 newlib 默认处理（`abort`），同样不会关 PWM，接电机前要处理。
 
 ## 3. 引脚（原理图 V3.1）
 
@@ -139,7 +139,7 @@ App/
   app_main.c/.h         LED（现在是空函数），由 Freq1kHzTask 每 1 ms 调用
   rtos/
     rtos_app_service.c  FreeRTOS 任务：Freq1kHzTask
-  bsp/                  EXTI 分发、断言停机
+  bsp/                  EXTI 分发
   ecat/
     hal/                esc_hw.c/.h：SOES 硬件层，LAN9252 的 SPI 访问、复位
     applications/       应用层，仿照 raspberry_lan9252demo
