@@ -1,3 +1,8 @@
-build
+build/
 mx.scratch
-!.settings
+.settings
+# 忽略 .vscode 文件夹下的所有内容
+.vscode/*
+
+# 但不要忽略 settings.json
+!.vscode/settings.json

@@ -5,5 +5,7 @@
     ],
     "cmake.preferredGenerators": [
         "Ninja"
-    ]
+    ],
+    "C_Cpp.clang_format_style": "file", // 告诉插件查找 .clang-format 文件
+    "editor.formatOnSave": true // 建议开启：保存时自动格式化
 }

@@ -1,0 +1,45 @@
+# 基于 Google 基础风格
+BasedOnStyle: Google
+
+# 基础缩进宽度
+IndentWidth: 4
+# Tab 宽度
+TabWidth: 4
+# 使用空格代替 Tab
+UseTab: Never
+# 每行字符限制，0 为不限制
+ColumnLimit: 160
+
+# === 对齐核心设置 ===
+# 1. 赋值对齐 (a   = 1;)
+AlignConsecutiveAssignments:
+  Enabled: true
+  AcrossEmptyLines: true  # 重要：遇到空行停止对齐，这样你可以通过空行给代码分组
+  AcrossComments: false    # 遇到注释是否停止对齐（通常选 false）
+
+# 2. 宏定义对齐 (#define A   1)
+AlignConsecutiveMacros: true
+
+# 3. 变量声明对齐 (int    a;) - 可选，看个人喜好
+AlignConsecutiveDeclarations: true
+
+# 4. 位域对齐 (unsigned a : 1;)
+AlignConsecutiveBitFields: true
+
+# --- 大括号换行策略 ---
+BreakBeforeBraces: Custom
+BraceWrapping:
+  AfterClass: true        # 类定义后换行
+  AfterControlStatement: true # if/for/while 后不换行
+  AfterFunction: true     # 函数定义大括号换行
+  BeforeElse: true        # else 前换行 (类似 Allman 风格)
+  SplitEmptyFunction: false
+
+# --- 缩进微调 ---
+AccessModifierOffset: -4
+NamespaceIndentation: None
+
+# --- 其他优化 ---
+PointerAlignment: Right # 指针对齐方式：Left, Right, Middle
+AllowShortFunctionsOnASingleLine: Empty # 允许短函数写在同一行
+SortIncludes: true # 自动整理 include 包含指令的顺序
