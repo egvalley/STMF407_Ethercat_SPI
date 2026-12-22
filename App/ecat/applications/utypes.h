@@ -35,9 +35,6 @@
 *********************************************************************************************************
 */
 
-// 0x7000:02 控制字
-#define ECAT_MOTOR_CW_CLEAR_ERROR (1u << 0)  // 上升沿清除电机错误
-
 /**
 *********************************************************************************************************
 *                                             DATA TYPES
@@ -122,6 +119,30 @@ typedef struct EcatSyncMgrParam_ {
 
 /**
 *********************************************************************************************************
+* @brief 错误处理设置，0x10F1
+*********************************************************************************************************
+*/
+typedef struct EcatErrorSettings_ {
+    // :01 本地错误的处理方式
+    uint32_t LocalErrorReaction;
+    // :02 同步错误计数上限
+    uint16_t SyncErrorCounterLimit;
+} EcatErrorSettings;
+
+/**
+*********************************************************************************************************
+* @brief 诊断计数，0x2000，只读
+*********************************************************************************************************
+*/
+typedef struct EcatDiagnostics_ {
+    // :01 LAN9252访问超时或无应答的次数
+    uint32_t EscSpiTimeouts;
+    // :02 含非法浮点数(NaN/Inf)而被丢弃的指令帧数
+    uint32_t CmdInvalidCnt;
+} EcatDiagnostics;
+
+/**
+*********************************************************************************************************
 * @brief 对象字典存储，类型名和变量名沿用SOES例程
 *********************************************************************************************************
 */
@@ -130,22 +151,14 @@ typedef struct Objects_ {
     uint32_t Serial;
 
     // 0x10F1 错误处理设置
-    struct {
-        uint32_t LocalErrorReaction;
-        uint16_t SyncErrorCounterLimit;
-    } ErrorSettings;
+    EcatErrorSettings ErrorSettings;
 
     // 0x1C32/0x1C33
     EcatSyncMgrParam SyncMgrOut;
     EcatSyncMgrParam SyncMgrIn;
 
     // 0x2000 诊断计数，只读
-    struct {
-        // :01 LAN9252访问超时或无应答的次数
-        uint32_t EscSpiTimeouts;
-        // :02 含非法浮点数(NaN/Inf)而被丢弃的指令帧数
-        uint32_t CmdInvalidCnt;
-    } Diagnostics;
+    EcatDiagnostics Diagnostics;
 
     // 0x6000 TxPDO
     EcatMotorFb MotorFb;

@@ -88,26 +88,23 @@ static esc_cfg_t esc_cfg = {
 */
 void cb_set_outputs(void)
 {
-    // TODO: 接真实电机时在这里把Obj.MotorCmd交给电机驱动
+    // 测试：不处理，debug时直接看Obj.MotorCmd
 }
 
 /**
 *********************************************************************************************************
 * @brief SOES打包TxPDO前调用，把反馈写进Obj.MotorFb
-* @note  电机驱动还没接，暂时把指令原样当反馈返回，只用来联调通信
+* @note  电机驱动还没接，除计数外都是固定的假数据，主站应原样读到
 *********************************************************************************************************
 */
 void cb_get_inputs(void)
 {
-    // step1: 状态，83扭矩 84MIT 85速度 86位置，其余一律报100失能
-    Obj.MotorFb.MotorState = 100u;
-
-    // step2: 刷新计数和物理量
+    Obj.MotorFb.MotorState = 86u;
     Obj.MotorFb.Sync0Counter++;
     Obj.MotorFb.MotorError     = 0u;
-    Obj.MotorFb.ActualPosition = Obj.MotorCmd.TargetPosition;
-    Obj.MotorFb.ActualVelocity = Obj.MotorCmd.TargetVelocity;
-    Obj.MotorFb.ActualTorque   = Obj.MotorCmd.TargetTorque;
+    Obj.MotorFb.ActualPosition = 1.0f;
+    Obj.MotorFb.ActualVelocity = 2.0f;
+    Obj.MotorFb.ActualTorque   = 3.0f;
 }
 
 /**
