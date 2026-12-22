@@ -51,94 +51,14 @@
 *        SPI1是主机，写DR后RXNE必然置位，等待不设超时
 *********************************************************************************************************
 */
-void BspSpi_EscWrite(uint16_t addr, const void *buf, uint16_t len)
-{
-    const uint8_t *tx = buf;
-
-    // step1: 拉低CS，发3字节头：指令、地址高字节、地址低字节，收到的字节读走丢弃
-    HAL_GPIO_WritePin(Ethercat_SPI_CS_GPIO_Port, Ethercat_SPI_CS_Pin, GPIO_PIN_RESET);
-    SPI1->DR = BSP_SPI_ESC_CMD_WRITE;
-    while ((SPI1->SR & SPI_SR_RXNE) == 0u)
-    {
-    }
-    (void)SPI1->DR;
-    SPI1->DR = addr >> 8;
-    while ((SPI1->SR & SPI_SR_RXNE) == 0u)
-    {
-    }
-    (void)SPI1->DR;
-    SPI1->DR = addr & 0xFFu;
-    while ((SPI1->SR & SPI_SR_RXNE) == 0u)
-    {
-    }
-    (void)SPI1->DR;
-
-    // step2: 发数据
-    for (uint16_t i = 0u; i < len; i++)
-    {
-        SPI1->DR = tx[i];
-        while ((SPI1->SR & SPI_SR_RXNE) == 0u)
-        {
-        }
-        (void)SPI1->DR;
-    }
-
-    // step3: 最后一个时钟结束后释放CS，手册要求两次传输之间CS保持高电平>=50ns(9个周期)，这里约150ns
-    while ((SPI1->SR & SPI_SR_BSY) != 0u)
-    {
-    }
-    HAL_GPIO_WritePin(Ethercat_SPI_CS_GPIO_Port, Ethercat_SPI_CS_Pin, GPIO_PIN_SET);
-    for (volatile uint32_t i = 0u; i < 3u; i++)
-    {
-    }
-}
+void BspSpi_EscWrite(uint16_t addr, const void *buf, uint16_t len) {}
 
 /**
 *********************************************************************************************************
 * @brief SPI1读LAN9252，时序同BspSpi_EscWrite
 *********************************************************************************************************
 */
-void BspSpi_EscRead(uint16_t addr, void *buf, uint16_t len)
-{
-    uint8_t *rx = buf;
-
-    // step1: 拉低CS，发3字节头：指令、地址高字节、地址低字节，收到的字节读走丢弃
-    HAL_GPIO_WritePin(Ethercat_SPI_CS_GPIO_Port, Ethercat_SPI_CS_Pin, GPIO_PIN_RESET);
-    SPI1->DR = BSP_SPI_ESC_CMD_READ;
-    while ((SPI1->SR & SPI_SR_RXNE) == 0u)
-    {
-    }
-    (void)SPI1->DR;
-    SPI1->DR = addr >> 8;
-    while ((SPI1->SR & SPI_SR_RXNE) == 0u)
-    {
-    }
-    (void)SPI1->DR;
-    SPI1->DR = addr & 0xFFu;
-    while ((SPI1->SR & SPI_SR_RXNE) == 0u)
-    {
-    }
-    (void)SPI1->DR;
-
-    // step2: 发0换数据
-    for (uint16_t i = 0u; i < len; i++)
-    {
-        SPI1->DR = 0u;
-        while ((SPI1->SR & SPI_SR_RXNE) == 0u)
-        {
-        }
-        rx[i] = (uint8_t)SPI1->DR;
-    }
-
-    // step3: 最后一个时钟结束后释放CS，并保持高电平>=50ns
-    while ((SPI1->SR & SPI_SR_BSY) != 0u)
-    {
-    }
-    HAL_GPIO_WritePin(Ethercat_SPI_CS_GPIO_Port, Ethercat_SPI_CS_Pin, GPIO_PIN_SET);
-    for (volatile uint32_t i = 0u; i < 3u; i++)
-    {
-    }
-}
+void BspSpi_EscRead(uint16_t addr, void *buf, uint16_t len) {}
 
 /**
 *********************************************************************************************************
