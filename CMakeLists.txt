@@ -48,7 +48,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     App/app_main.c
     App/bsp/bsp.c
     App/ecat/ecat_app.c
-    App/ecat/esc_hw_lan9252.c
+    App/ecat/hal/esc_hw.c
     App/ecat/objectlist.c
     App/motor/motor_service.c
     App/rtos/rtos_app_service.c
@@ -65,6 +65,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     App
     App/bsp
     App/ecat
+    App/ecat/hal
     App/motor
     App/rtos
     App/utils
