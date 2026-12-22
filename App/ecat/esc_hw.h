@@ -79,10 +79,6 @@
 */
 
 typedef struct EscHwMaster_ {
-    // 访问超时或芯片无应答的累计次数，上报到0x2000:01
-    volatile uint32_t timeout_cnt;
-    // 读失败时交给SOES的填充字节，每次失败取反，原因见ESC_read
-    uint8_t timeout_fill;
 } EscHwMaster;
 
 extern EscHwMaster esc_hw;
