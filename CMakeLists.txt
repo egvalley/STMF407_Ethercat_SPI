@@ -50,9 +50,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     App/ecat/ecat_app.c
     App/ecat/esc_hw_lan9252.c
     App/ecat/objectlist.c
-    App/motor/motor_can.c
-    App/motor/motor_cmd.c
-    App/motor/motor_protocol.c
+    App/motor/motor_service.c
+    App/rtos/rtos_app_service.c
 
     # SOES 3.2.1 EtherCAT slave stack (FoE/EoE off, see App/ecat/ecat_options.h)
     Middlewares/SOES-3.2.1/soes/ecat_slv.c
@@ -67,6 +66,8 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     App/bsp
     App/ecat
     App/motor
+    App/rtos
+    App/utils
     Middlewares/SOES-3.2.1/soes
     Middlewares/SOES-3.2.1/soes/include/sys/gcc
 )

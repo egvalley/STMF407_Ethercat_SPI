@@ -1,95 +1,159 @@
 /**
- * @file    utypes.h
- * @brief   Storage behind the object dictionary (objectlist.c).
- *
- * SOES packs/unpacks the process data directly from/to these fields:
- * Obj.Command is written when SM2 (RxPDO) arrives, Obj.Feedback is read
- * when SM3 (TxPDO) is written.
- */
-#ifndef UTYPES_H
-#define UTYPES_H
+*********************************************************************************************************
+* Copyright (C) 2015-2026 by Tether - All Rights Reserved. *
+*                                                                                                       *
+* This file is part of the project. *
+*                                                                                                       *
+* This file can not be copied and/or distributed without the express permission of the project owner.   *
+*********************************************************************************************************/
 
-#include "cc.h"
+/**
+*********************************************************************************************************
+* @file   : utypes.h
+* @author : ssw
+* @date   : 22 Dec 2026
+* @brief  : 对象字典的存储变量，objectlist.c的每个条目指向这里的一个成员
+*           PDO字节布局见objectlist.c开头的表
+*********************************************************************************************************
+*/
 
-/* 0x1C32 / 0x1C33 SyncManager parameters (ETG.1020) */
-typedef struct
-{
-   uint16_t SyncMode;              /* :01  0 free run, 1 SM2 event, 2 DC SYNC0 */
-   uint32_t CycleTime;             /* :02  ns */
-   uint32_t ShiftTime;             /* :03  ns */
-   uint16_t SyncModesSupported;    /* :04 */
-   uint32_t MinCycleTime;          /* :05  ns */
-   uint32_t CalcCopyTime;          /* :06  ns */
-   uint32_t MinDelayTime;          /* :07  ns */
-   uint16_t GetCycleTime;          /* :08 */
-   uint32_t DelayTime;             /* :09  ns */
-   uint32_t Sync0CycleTime;        /* :0A  ns */
-   uint16_t SmEventMissedCnt;      /* :0B */
-   uint16_t CycleTimeTooSmallCnt;  /* :0C */
-   uint8_t  SyncError;             /* :20 */
-} SyncMgrParam_t;
+#ifndef APP_ECAT_UTYPES_H
+#define APP_ECAT_UTYPES_H
 
-typedef struct
-{
-   /* 0x1018:04 */
-   uint32_t serial;
+/**
+*********************************************************************************************************
+*                                            INCLUDE FILES
+*********************************************************************************************************
+*/
 
-   /* 0x10F1 Error settings */
-   struct
-   {
-      uint32_t LocalErrorReaction;
-      uint16_t SyncErrorCounterLimit;
-   } ErrorSettings;
+#include <math.h>
+#include <stdint.h>
 
-   /* 0x1C32 / 0x1C33 */
-   SyncMgrParam_t SyncMgrOut;
-   SyncMgrParam_t SyncMgrIn;
+/**
+*********************************************************************************************************
+*                                               DEFINES
+*********************************************************************************************************
+*/
 
-   /* 0x2000 Diagnostics (read only, refreshed by the main loop) */
-   struct
-   {
-      uint32_t CanTxFrames;
-      uint32_t CanTxDropped;
-      uint32_t CanRxFrames;
-      uint32_t CanErrors;
-      uint32_t EscSpiTimeouts;
-      uint32_t CommandsRejected;
-      uint32_t FeedbackTimeouts;
-   } Diagnostics;
+// 0x7000:02 控制字
+#define ECAT_MOTOR_CW_CLEAR_ERROR (1u << 0)  // 上升沿清除电机错误
 
-   /* 0x6000 Feedback, TxPDO 0x1A00 (slave -> master) */
-   struct
-   {
-      uint16_t StatusWord;
-      uint8_t  MotorState;
-      uint8_t  FeedbackCounter;
-      uint32_t MotorError;
-      float    ActualPosition;   /* rad   */
-      float    ActualVelocity;   /* rad/s */
-      float    ActualTorque;     /* mNm   */
-   } Feedback;
+/**
+*********************************************************************************************************
+*                                             DATA TYPES
+*********************************************************************************************************
+*/
 
-   /* 0x7000 Command, RxPDO 0x1600 (master -> slave) */
-   struct
-   {
-      uint16_t ControlWord;
-      float    TargetPosition;   /* rad   */
-      float    TargetVelocity;   /* rad/s */
-      float    TargetTorque;     /* mNm, feed-forward */
-   } Command;
+/**
+*********************************************************************************************************
+* @brief 电机控制指令，0x7000，RxPDO 0x1600，物理量都是减速箱出端
+*********************************************************************************************************
+*/
+typedef struct EcatMotorCmd_ {
+    // :01 目标状态，83扭矩 84MIT 85速度 86位置，其余值一律按失能处理，数值见motor_service.h的MotorStateType
+    uint16_t TargetState;
+    // :02 控制字，ECAT_MOTOR_CW_xxx
+    uint16_t ControlWord;
+    // :03 目标位置 [rad]，位置环、MIT用
+    float_t TargetPosition;
+    // :04 目标速度 [rad/s]，速度环、MIT用
+    float_t TargetVelocity;
+    // :05 目标扭矩 [mNm]，扭矩环用，MIT时是扭矩前馈
+    float_t TargetTorque;
+    // :06 MIT刚度 [mNm/rad]
+    float_t MitSpring;
+    // :07 MIT阻尼 [mNm*s/rad]
+    float_t MitDamper;
+} EcatMotorCmd;
 
-   /* 0x8000 Settings */
-   struct
-   {
-      float    PositionMin;      /* rad, limit off if Min >= Max */
-      float    PositionMax;      /* rad   */
-      float    VelocityMax;      /* rad/s */
-      float    TorqueMax;        /* mNm   */
-      uint16_t FeedbackTimeout;  /* ms    */
-      uint8_t  CanNodeId;
-   } Settings;
+/**
+*********************************************************************************************************
+* @brief 电机反馈，0x6000，TxPDO 0x1A00，同一个SYNC0时刻采样，物理量都是减速箱出端
+*********************************************************************************************************
+*/
+typedef struct EcatMotorFb_ {
+    // :01 当前状态，数值见motor_service.h的MotorStateType
+    uint16_t MotorState;
+    // :02 SYNC0计数，每次采样+1，主站可用来判断反馈是否更新
+    uint16_t Sync0Counter;
+    // :03 错误字，bit0~bit3内环，bit4~bit7外环
+    uint32_t MotorError;
+    // :04 实际位置 [rad]
+    float_t ActualPosition;
+    // :05 实际速度 [rad/s]
+    float_t ActualVelocity;
+    // :06 实际扭矩 [mNm]
+    float_t ActualTorque;
+} EcatMotorFb;
+
+/**
+*********************************************************************************************************
+* @brief 同步管理器参数，0x1C32输出、0x1C33输入，定义见ETG.1020
+*********************************************************************************************************
+*/
+typedef struct EcatSyncMgrParam_ {
+    // :01 同步方式，本从站固定为2，即DC SYNC0
+    uint16_t SyncMode;
+    // :02 周期 [ns]
+    uint32_t CycleTime;
+    // :03 相对SYNC0的偏移 [ns]
+    uint32_t ShiftTime;
+    // :04 支持的同步方式
+    uint16_t SyncModesSupported;
+    // :05 最小周期 [ns]
+    uint32_t MinCycleTime;
+    // :06 复制时间 [ns]，输出：SM2事件到指令锁存完；输入：SYNC0到TxPDO写完
+    uint32_t CalcCopyTime;
+    // :07 最小延迟 [ns]
+    uint32_t MinDelayTime;
+    // :08 写1开始测量周期，未实现
+    uint16_t GetCycleTime;
+    // :09 从SYNC0到输出生效的时间 [ns]
+    uint32_t DelayTime;
+    // :0A SYNC0周期 [ns]
+    uint32_t Sync0CycleTime;
+    // :0B SYNC0到来时没有新指令的累计次数
+    uint16_t SmEventMissedCnt;
+    // :0C 周期过短次数，未实现
+    uint16_t CycleTimeTooSmallCnt;
+    // :20 同步错误标志，1表示因同步错误退出过OP，再次进SAFEOP时清0
+    uint8_t SyncError;
+} EcatSyncMgrParam;
+
+/**
+*********************************************************************************************************
+* @brief 对象字典存储，类型名和变量名沿用SOES例程
+*********************************************************************************************************
+*/
+typedef struct Objects_ {
+    // 0x1018:04 序列号，由MCU的96位UID算出
+    uint32_t Serial;
+
+    // 0x10F1 错误处理设置
+    struct {
+        uint32_t LocalErrorReaction;
+        uint16_t SyncErrorCounterLimit;
+    } ErrorSettings;
+
+    // 0x1C32/0x1C33
+    EcatSyncMgrParam SyncMgrOut;
+    EcatSyncMgrParam SyncMgrIn;
+
+    // 0x2000 诊断计数，只读
+    struct {
+        // :01 LAN9252访问超时或无应答的次数
+        uint32_t EscSpiTimeouts;
+        // :02 含非法浮点数(NaN/Inf)而被丢弃的指令帧数
+        uint32_t CmdInvalidCnt;
+    } Diagnostics;
+
+    // 0x6000 TxPDO
+    EcatMotorFb MotorFb;
+
+    // 0x7000 RxPDO
+    EcatMotorCmd MotorCmd;
 } _Objects;
 
 extern _Objects Obj;
 
-#endif /* UTYPES_H */
+#endif /* APP_ECAT_UTYPES_H */

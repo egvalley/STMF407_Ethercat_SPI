@@ -1,117 +1,110 @@
-# STM32F407 + LAN9252 EtherCAT 从站（SOES）— 电机桥接固件
+# STM32F407 + LAN9252 EtherCAT 从站（SOES）
 
-EtherCAT 开发板 V3.1（STM32F407ZET6 + LAN9252，SPI 连接），SOES 3.2.1 中断模式。
-本板把 EtherCAT 主站的命令转发到 CAN 上的电机控制板，再把电机反馈送回主站：
+EtherCAT 开发板 V3.1（STM32F407ZET6 + LAN9252，SPI 连接），SOES 3.2.1，DC 同步，控制一个电机：
 
 ```
-EtherCAT 主站 ──EtherCAT── LAN9252 ──SPI1── STM32F407 ──CAN1 (TJA1050)── 电机控制板
+EtherCAT 主站 ──EtherCAT── LAN9252 ──SPI1 / IRQ / SYNC0── STM32F407 ──电机驱动接口── 电机
 ```
 
-> 当前是框架版本：数据通路完整、可编译，但 **CAN 帧格式是占位协议**，需要和电机板对齐后再联调。
+> 电机驱动现在是**占位实现**（`App/motor/motor_service.c`）：收到的指令直接当反馈返回，只用来联调 EtherCAT。接真实电机见第 2 节末尾。
 
 ## 1. 工作流程与代码对应
 
-| 流程图步骤 | 代码位置 |
-|---|---|
-| STM32 上电，初始化 SPI / GPIO / CAN | `Core/Src/main.c` 中 CubeMX 生成的 `MX_*_Init()` |
-| LAN9252 初始化 | `lan9252_hw_init()`（`App/ecat/esc_hw_lan9252.c`）：RST# 复位 → BYTE_TEST → HW_CFG.READY → 屏蔽全部 AL 事件 → IRQ 推挽低有效 |
-| SOES 初始化 | `ecat_app_init()`（`App/ecat/ecat_app.c`）：先带超时等 EEPROM 加载完成，再 `ecat_slv_init()` |
-| EtherCAT 状态机 → OP | 主循环每 1 ms 调用 `ecat_slv_poll()`（AL 控制、SM 变化、邮箱/SDO） |
-| SM2 数据事件 → SPI 读 RxPDO | EXTI0（PC0）→ `ecat_app_pdi_isr()` → `DIG_process(OUTPUTS)` |
-| 解析目标位置/速度 → 控制命令缓冲 | `cb_set_outputs()` → `motor_cmd_latch()` |
-| SYNC0 同步中断 | EXTI3（PC3）→ `ecat_app_sync0_isr()` |
-| 检查命令合法性 | `app_hook()` → `motor_cmd_dispatch()`：OP 状态、NaN/Inf、按 0x8000 限幅 |
-| CAN 发送控制命令 | `motor_proto_encode_cmd()` + `motor_can_send()` |
-| CAN 接收反馈 → 更新反馈缓冲 | CAN1_RX0 中断 → `on_can_frame()`（`App/motor/motor_cmd.c`） |
-| TxPDO 打包 → SPI 写 LAN9252 | `cb_get_inputs()` → SOES `TXPDO_update()` 写 SM3 |
+三个执行者各管一件事，代码都在 `App/ecat/ecat_app.c`：
 
-两种同步方式（由主站决定，`ESC_checkDC()` 自动识别）：
-
-- **SM 同步（不用 DC）**：整条链在 SM2 中断里一次做完：读 RxPDO → 检查并发 CAN → 写 TxPDO。
-- **DC 同步（SYNC0）**：SM2 中断只读 RxPDO 存入命令缓冲；SYNC0 中断做检查、发 CAN、写 TxPDO。
-  SM2/SYNC0 计数相差超过 0x10F1:02（默认 4）时报同步错误，从站进入 SAFEOP+ERR。
-
-第 N 个周期写回的 TxPDO 是当时最新收到的反馈（通常是对第 N-1 个周期命令的响应），即一个周期的固有延迟。
-
-## 2. 需要先决定：FDCAN 在这块板上用不了
-
-流程图里写的是 FDCAN，但：
-
-- STM32F407 只有 bxCAN（经典 CAN 2.0B，每帧最多 8 字节，单一波特率）；
-- 板上收发器 TJA1050 也只支持经典 CAN；
-- `G474_MotorFirmware` 的 FDCAN 配置为 FD + BRS（仲裁段 1 Mbit/s，数据段 5 Mbit/s，最长 64 字节）。
-  如果电机控制板沿用这种帧，F407 既收不到也发不出。
-
-可选方案：
-
-1. **电机板在这条链路上改发经典 CAN 帧**（`FDFormat = FDCAN_CLASSIC_CAN`，BRS 关，DLC ≤ 8）。
-   G4 的 FDCAN 可以和 FD 帧混用。本框架按这个方案实现，硬件不用改。
-2. 换带 FDCAN 的主控（STM32G4/H7）并换 CAN FD 收发器（如 TCAN1042、MCP2562FD）。
-3. 外挂 SPI CAN FD 控制器（MCP2518FD）和 CAN FD 收发器。
-
-经典 CAN 1 Mbit/s 的带宽估算：一帧 8 字节约 110–135 µs。每周期 2 帧命令 + 2 帧反馈约 0.5 ms，
-1 kHz 周期下单电机约占 50 % 总线负载，两个电机放不下（要么降频、要么压缩帧、要么用 CAN FD）。
-
-## 3. 过程数据（PDO）
-
-单位沿用电机固件（减速箱输出端）：位置 rad，速度 rad/s，力矩 mNm。
-
-**RxPDO 0x1600 → SM2（主站 → 从站，14 字节）**
-
-| 对象 | 名称 | 类型 | 说明 |
+| 执行者 | 触发 | 内容 | 函数 |
 |---|---|---|---|
-| 0x7000:01 | ControlWord | UINT16 | bit0 使能，bit1 故障复位（上升沿），其余保留，原样转发给电机板 |
-| 0x7000:02 | TargetPosition | REAL32 | rad |
-| 0x7000:03 | TargetVelocity | REAL32 | rad/s |
-| 0x7000:04 | TargetTorque | REAL32 | mNm，前馈，不用可填 0 |
+| Freq1kHzTask | 每 1 ms | 维护协议栈：AL 状态机、SDO、看门狗和同步监视、LAN9252 掉线恢复 | `EcatApp_Frequency1kHzCallBack()` |
+| SM2 事件 | IRQ 引脚 → EXTI0 | 读 RxPDO，把指令锁存下来，不执行 | `EcatApp_Sm2CallBack()` → `cb_set_outputs()` |
+| SYNC0 事件 | SYNC0 引脚 → EXTI3 | 执行锁存的指令，同时采样电机反馈 | `EcatApp_Sync0CallBack()` → `EcatApp_MotorExecute()` |
 
-**TxPDO 0x1A00 → SM3（从站 → 主站，20 字节）**
+一个周期：
 
-| 对象 | 名称 | 类型 | 说明 |
-|---|---|---|---|
-| 0x6000:01 | StatusWord | UINT16 | 见下表 |
-| 0x6000:02 | MotorState | UINT8 | 电机状态机码（信息字 bit31..24） |
-| 0x6000:03 | FeedbackCounter | UINT8 | 每收到一组完整反馈 +1，用来判断反馈是否刷新 |
-| 0x6000:04 | MotorError | UINT32 | 电机错误位（信息字 bit23..0） |
-| 0x6000:05 | ActualPosition | REAL32 | rad |
-| 0x6000:06 | ActualVelocity | REAL32 | rad/s |
-| 0x6000:07 | ActualTorque | REAL32 | mNm |
+```
+主站帧到达                 SYNC0                     下一帧到达
+   │                        │                            │
+   ├─ SM2 事件：锁存指令     ├─ 执行指令，采样反馈          ├─ 带走 TxPDO
+   │                        ├─ EXTI0：写 TxPDO            │
+   │◄────── ≥ 200 µs ──────►│◄──────── ≥ 150 µs ────────►│
+```
 
-**StatusWord（本桥接板生成）**
+- SYNC0 事件不访问 SPI。它采样完反馈后软件触发 EXTI0，由 EXTI0 写 TxPDO。
+- **SYNC0 的相位在主站上设置**，要满足图里的两个间隔。左边不够，指令要晚一个周期执行；右边不够，主站读到的是上一周期的反馈。
+- 某个 SYNC0 到来时没有新指令，算丢一帧：电机保持上一帧的设定值，0x1C32:0B 加 1。默认连续丢 2 帧就退到 SAFEOP 并报错；门限是 0x10F1:02，每丢一帧计数 +3，每收一帧 -1，超过门限报错。
+- 离开 OP 时电机失能。重新进 OP 后按主站当时的 TargetState 执行，**主站如果还给着运行状态，电机会立即重新使能**。
 
-| bit | 含义 |
+启动过程：
+
+| 步骤 | 代码位置 |
 |---|---|
-| 0 | 从站在 OP，命令正在转发 |
-| 1 | 最近一次命令通过合法性检查 |
-| 2 | 正在向电机板发送使能 |
-| 3 | 设定值被 0x8000 的限幅截断 |
-| 4 | 命令含 NaN/Inf 被拒绝，改发上一次合法命令（没有则发失能） |
-| 5 | 反馈新鲜（距上次完整反馈 ≤ 0x8000:05 ms） |
-| 6 | 电机板报告了错误位 |
-| 7 | CAN 错误被动 / 离线，或发送被丢弃 |
+| 初始化 SPI / GPIO | `Core/Src/main.c` 中 CubeMX 生成的 `MX_*_Init()` |
+| 创建任务 | `main.c` 的 USER CODE RTOS_THREADS 段调用 `RtosApp_Init()`（`App/rtos/rtos_app_service.c`） |
+| 复位、检查 LAN9252 | `EcatApp_Init()` → `EscHw_Init()`（`App/ecat/esc_hw_lan9252.c`）：RST# 复位 → BYTE_TEST → READY → 打开 IRQ 引脚 |
+| 启动 SOES | 1 kHz 任务等 EEPROM 加载完成后调用 `ecat_slv_init()` |
+| 进 SAFEOP | `EcatApp_CheckDcHook()` 检查 DC 配置；`EcatApp_PostStateChangeHook()` 先写好一帧 TxPDO 再报 SAFEOP |
+
+## 2. 过程数据（PDO）
+
+物理量都是减速箱出端，小端。
+
+**RxPDO 0x1600 → SM2（主站 → 从站，24 字节）**
+
+| 字节 | 对象 | 名称 | 类型 | 说明 |
+|---|---|---|---|---|
+| 0..1 | 0x7000:01 | TargetState | UINT16 | 见下表 |
+| 2..3 | 0x7000:02 | ControlWord | UINT16 | bit0 上升沿清除电机错误 |
+| 4..7 | 0x7000:03 | TargetPosition | REAL32 | rad |
+| 8..11 | 0x7000:04 | TargetVelocity | REAL32 | rad/s |
+| 12..15 | 0x7000:05 | TargetTorque | REAL32 | mNm，MIT 时是扭矩前馈 |
+| 16..19 | 0x7000:06 | MitSpring | REAL32 | mNm/rad |
+| 20..23 | 0x7000:07 | MitDamper | REAL32 | mNm·s/rad |
+
+| TargetState | 含义 | 使用的设定值 |
+|---|---|---|
+| 83 | 扭矩环 | TargetTorque |
+| 84 | MIT | 全部 5 个 |
+| 85 | 速度环 | TargetVelocity |
+| 86 | 位置环 | TargetPosition |
+| 其余值（包括 0） | 失能 | — |
+
+**TxPDO 0x1A00 → SM3（从站 → 主站，20 字节）**，同一个 SYNC0 时刻采样：
+
+| 字节 | 对象 | 名称 | 类型 | 说明 |
+|---|---|---|---|---|
+| 0..1 | 0x6000:01 | MotorState | UINT16 | 83~86 同上，100 失能，164 / 165 错误 |
+| 2..3 | 0x6000:02 | Sync0Counter | UINT16 | 每个 SYNC0 +1，用来判断反馈是否在刷新 |
+| 4..7 | 0x6000:03 | MotorError | UINT32 | bit0~3 内环，bit4~7 外环 |
+| 8..11 | 0x6000:04 | ActualPosition | REAL32 | rad |
+| 12..15 | 0x6000:05 | ActualVelocity | REAL32 | rad/s |
+| 16..19 | 0x6000:06 | ActualTorque | REAL32 | mNm |
+
+- 清错后电机停在失能，主站改变一次 TargetState（比如先给 0 再给 84）才会重新使能。
+- 设定值里有 NaN 或 Inf 时整帧丢弃，按丢帧处理，0x2000:02 加 1。
 
 **其他对象**
 
-- 0x8000 Settings（SDO 可写，写入时做合理性检查）：PositionMin/Max（Min ≥ Max 表示不限位置）、
-  VelocityMax、TorqueMax（总是生效，0 表示不允许运动）、FeedbackTimeout（ms）、CanNodeId（1–127，仅 PREOP 可写）。
-  默认值在 `App/app_config.h`，**目前是占位值**。
-- 0x2000 Diagnostics（只读）：CAN 收发计数、CAN 错误、LAN9252 SPI 超时次数、被拒命令数、反馈超时次数。
-- 0x10F1 Error Settings、0x1C32/0x1C33 SyncManager 参数（ETG.1020）、0x1018 Identity（序列号由 MCU UID 生成）。
+- 0x2000 Diagnostics（只读）：:01 LAN9252 访问超时或无应答的次数，:02 含非法浮点数的指令帧数。
+- 0x10F1:02 同步错误门限，默认 4，可写。
+- 0x1C32 / 0x1C33 SyncManager 参数（ETG.1020）：SyncMode 固定为 2（DC SYNC0）；:06 就是上图的 200 µs 和 150 µs。
+- 0x1018 Identity，序列号由 MCU UID 生成。
 
-## 4. CAN 协议（占位，待与电机板确定）
+**修改 PDO** 时以下几处要一起改：
 
-经典 CAN，11 位 ID，小端，IEEE-754 float，node 默认 1（0x8000:06）。只有 `App/motor/motor_protocol.c` 知道帧格式，改协议只动这一个文件。
+- `App/ecat/utypes.h`：存储结构体；
+- `App/ecat/objectlist.c`：0x7000 / 0x6000 对象、0x1600 / 0x1A00 映射、文件开头的布局表；
+- `App/ecat/ecat_app.c`：`EcatApp_MotorExecute()`、`EcatApp_Sync0CallBack()`，新增浮点设定值要在 `cb_set_outputs()` 里检查；
+- `App/ecat/esi/STM32F407_LAN9252.xml`：RxPdo / TxPdo，版本号 +1（`app_config.h` 的 `APP_ECAT_REVISION` 同步改），改完重写 EEPROM；
+- RxPDO 超过 42 字节时，还要在 `ecat_options.h` 和 ESI 里把 SM3 的起始地址往后挪。
 
-| ID | 方向 | 内容 |
-|---|---|---|
-| 0x200 + node | 本板 → 电机板 | [0..3] 目标位置，[4..7] 目标速度 |
-| 0x300 + node | 本板 → 电机板 | [0..3] 力矩，[4..5] 控制字，[6] 序号，[7] 0；作为"生效"帧，在 0x200 之后发送 |
-| 0x180 + node | 电机板 → 本板 | [0..3] 实际位置，[4..7] 实际速度 |
-| 0x280 + node | 电机板 → 本板 | [0..3] 信息字（bit31..24 状态，bit23..0 错误，与 G474 固件一致），[4..7] 力矩 |
+**接真实电机**（接口与 G491_SingleMotor 的 `Motor_Driver` 同名，调用处不用改）：
 
-邮箱满时（电机板不在线或总线过载）会丢掉旧的待发帧，保证最新命令优先。离开 OP、看门狗或同步错误时立即发送一帧失能。
+1. 加入原驱动的源文件，删掉 `App/motor/motor_service.c/.h`；
+2. `App/ecat/ecat_app.h` 里的 `motor_service.h` 换成 `motor_common.h`、`motor_set_service.h`、`motor_get_service.h`、`motor_error_handle.h`；
+3. 电流环中断的抢占优先级设为 0~3，否则会被 SYNC0 事件推迟；
+4. 确认这些接口可以在中断里调用，它们都在 SYNC0 事件（优先级 4）里执行；
+5. `bsp.c` 的 `__assert_func()` 和 `main.c` 的 `Error_Handler()` 会关总中断并停住，PWM 会停在最后的占空比上，要在里面先关 PWM。
 
-## 5. 引脚（原理图 V3.1）
+## 3. 引脚（原理图 V3.1）
 
 原理图：[Documents/EtherCAT开发板原理图V3.1.pdf](Documents/EtherCAT开发板原理图V3.1.pdf)
 
@@ -119,87 +112,108 @@ EtherCAT 主站 ──EtherCAT── LAN9252 ──SPI1── STM32F407 ──CA
 |---|---|---|---|
 | SPI SCK / MISO / MOSI | 19 / 13 / 17 | PA5 / PA6 / PA7 | SPI1，模式 0，10.5 MHz |
 | SPI CS | 50 | PA8 | 软件片选，空闲高 |
-| IRQ | 44 | PC0 | EXTI0 下降沿，上拉（LAN9252 配成推挽低有效） |
-| SYNC0 | 34 | PC3 | EXTI3 上升沿，下拉 |
-| SYNC1 | 18 | PC1 | 输入下拉（暂未使用） |
+| IRQ | 44 | PC0 | EXTI0 下降沿，上拉。只输出 SM2 事件 |
+| SYNC0 | 34 | PC3 | EXTI3 上升沿，下拉。脉宽 10 µs |
+| SYNC1 | 18 | PC1 | 输入下拉（未使用） |
 | RST# | 11 | PF8 | 开漏，板上 10k 上拉 + 100 nF |
-| CAN RX / TX | — | PB8 / PB9 | CAN1，1 Mbit/s，采样点 85.7 % |
 | LED_1..LED_5 | — | PB12..PB15, PB11 | 低电平点亮 |
 
 注意：PE12 / PD15 / PD14 / PE8 在板上与 SPI 信号并联（FSMC 复用），必须保持输入（复位状态），不要在 CubeMX 里分配。
 
-## 6. 中断优先级与并发
+## 4. 任务、中断与并发
 
-| 优先级 | 中断 | 内容 |
+| 任务 | 优先级 | 内容 |
 |---|---|---|
-| 1 | CAN1_RX0 | 收反馈帧，写反馈缓冲 |
-| 2 | EXTI0 / EXTI3 | LAN9252 IRQ / SYNC0，跑 SOES 过程数据 |
-| 3 | CAN1_SCE | CAN 错误状态变化 |
-| 5 | OTG_FS | USB（原为 0，已调低） |
-| 15 | SysTick | HAL 时基 |
+| Freq1kHzTask | osPriorityRealtime，栈 2 KB | 协议栈维护和 LED |
+| defaultTask | osPriorityNormal | CubeMX 生成，USB 设备初始化 |
 
-- SPI 被主循环和 EXTI 中断共用：每次 `ESC_read()` / `ESC_write()` 都用 BASEPRI 屏蔽优先级 ≥ 2 的中断，
-  保证 SPI 事务原子；CAN 接收（优先级 1）不受影响。
-- 反馈缓冲由 CAN 中断写，读取时短暂屏蔽优先级 1。
-- LAN9252 的 IRQ 是电平信号，EXTI 只认边沿：中断里循环处理直到 IRQ 释放；主循环发现 IRQ 长时间为低会软件触发 EXTI0 补救。
-- 中断里的超时用 DWT 周期计数器，不依赖 SysTick。
+| NVIC 优先级 | 中断 | 内容 |
+|---|---|---|
+| 4 | EXTI3（SYNC0） | 执行指令、采样反馈 |
+| 5 | EXTI0（IRQ） | 收指令、写 TxPDO，唯一访问 SPI 的中断 |
+| 5 | OTG_FS | USB |
+| 15 | SysTick / PendSV | FreeRTOS 节拍，HAL 时基共用 SysTick |
 
-SPI 10.5 MHz 下一个 SM 同步周期约有 150–200 µs 的 SPI 通信，所以最小 DC 周期设为 500 µs（`APP_DC_MIN_CYCLE_NS`），建议 1 ms。
-LAN9252 的 READ 指令支持到 30 MHz，确认信号质量后可把 SPI 分频改为 4（21 MHz）。
+- SYNC0 的优先级高于 `configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY`（5），RTOS 临界区不会推迟它；代价是里面**不能调用 RTOS 接口，也不能访问 SPI**。
+- 任务和 EXTI0 共用 SPI1。每次 ESC 寄存器访问、每块 PRAM 访问（最多 32 字节）各自放在一个临界区里，互不插入。
+- 指令和反馈在两个中断之间传递，复制时短暂关总中断，避免读到半新半旧的数据。
+- LAN9252 掉线、SPI 断线或被复位后，约 3 ms 内发现并让电机失能，之后每秒重新初始化一次，恢复后由主站重新带到 OP。
 
-## 7. 上板调试步骤
+以下时间由指令级模拟器估算（Release，SPI 10.5 MHz），上板后要实测：
+
+| 项目 | 典型 | 最长 |
+|---|---|---|
+| 帧到达 → 指令锁存完 | 75 µs | 140 µs |
+| SYNC0 → 设定值交给电机接口 | 1 µs | 2 µs |
+| SYNC0 → TxPDO 写完 | 40 µs | 100 µs |
+| 单个临界区 | — | 60 µs |
+
+LAN9252 的 READ 指令支持到 30 MHz，确认信号质量后可把 SPI 分频改为 4（21 MHz），以上时间会明显缩短。
+
+## 5. 上板调试步骤
 
 1. 烧录后看 LED：
 
    | LED | 含义 |
    |---|---|
-   | LED_2（ERR）常亮 | LAN9252 SPI 不通（BYTE_TEST / READY 超时），每秒重试 |
+   | LED_2（ERR）常亮 | LAN9252 SPI 不通，每秒重试 |
    | LED_2 快闪（10 Hz） | LAN9252 正常但 EEPROM 未加载（空片或内容无效） |
-   | LED_2 慢闪（2.5 Hz） | AL 状态带错误标志（看门狗、同步错误、配置被拒） |
+   | LED_2 慢闪（2.5 Hz） | AL 状态带错误标志，查第 5 步的表 |
    | LED_1（RUN） | 灭 INIT，闪烁 PREOP，单闪 SAFEOP，常亮 OP |
-   | LED_3 | 常亮反馈正常，快闪 CAN 错误 |
-   | LED_4 | 正在向电机板发使能 |
-   | LED_5 | 心跳 1 Hz |
+   | LED_3 / LED_4 | 未使用，常灭 |
+   | LED_5 | 心跳 1 Hz（Freq1kHzTask 在运行） |
 
-2. **写 EEPROM**：用 TwinCAT（或其他支持写 SII 的主站工具）把 `App/ecat/esi/STM32F407_LAN9252_MotorBridge.xml`
-   写进 24FC512，然后让主站重载 EEPROM 或重新上电。如果 EEPROM 里是 SOES 例程的 ConfigData（`8002000000000000`），
-   SYNC0 引脚处于 LATCH 输入模式，DC 模式下收不到 SYNC0，必须重写。
-3. 主站扫描 → PREOP → SAFEOP → OP，先用 SM-Synchron，再试 DC（SYNC0）。
-4. 用 SDO 读 0x2000 看计数：SPI 超时应为 0；没有电机板时 CAN 发送会因无应答堆积，表现为丢帧计数增长和 LED_3 快闪。
+2. **重写 EEPROM**：PDO 和同步方式都变了，ESI 版本号已改为 2。用 TwinCAT（或其他能写 SII 的工具）把
+   `App/ecat/esi/STM32F407_LAN9252.xml` 写进 24FC512，然后重新上电；TwinCAT 要先重新加载 ESI 再扫描。
+3. **主站必须启用 DC**：AssignActivate 0x0300，SYNC0 周期 0.5~10 ms，每个 SYNC0 周期发一帧过程数据，相位按第 1 节的要求设置。
+   IgH 主站对应 `ecrt_slave_config_dc(sc, 0x0300, 周期, SYNC0偏移, 0, 0)`。
+4. 进 OP 后用示波器看 PC3（SYNC0）和 PC0（IRQ），每个周期各一次，IRQ 在前。
+   TargetState 写 86、TargetPosition 写 1.0，应读回 MotorState = 86、ActualPosition = 1.0，Sync0Counter 每周期 +1。
+   用 SDO 读 0x2000:01、0x2000:02、0x1C32:0B，都应为 0。
+5. 状态切换被拒绝或从 OP 掉下来时，按 AL 状态码查：
 
-## 8. 待确认 / TODO
+   | AL 状态码 | 原因 | 先查什么 |
+   |---|---|---|
+   | 0x001D / 0x001E | SM2 / SM3 配置与固件不符 | 主站或 EEPROM 还在用旧 ESI |
+   | 0x0028 | 主站没有启用 DC | 第 3 步 |
+   | 0x0030 | 开了 SYNC 但没有开 SYNC0 | AssignActivate |
+   | 0x0036 | SYNC0 周期不在 0.5~10 ms | 主站周期 |
+   | 0x001A | SYNC0 到来时连续没有新指令 | 主站丢帧；SYNC0 离帧太近 |
+   | 0x001B | 主站停发过程数据，SM2 看门狗超时 | 主站是否停止；默认门限下会先报 0x001A |
+   | 0x002D | OP 下没有 SYNC0：中途断掉 30 ms，或进 OP 后 200 ms 一直没有 | PC3 有没有脉冲；EEPROM 里 0x0151 是否为 0x66 |
 
-- [ ] CAN FD 方案（第 2 节）。
-- [ ] 电机板 CAN 协议：ID、字节布局、单位、控制字语义 → `App/motor/motor_protocol.c`。
-- [ ] 限幅和超时的默认值 → `App/app_config.h`。
+## 6. 待确认 / TODO
+
+- [ ] 上板验证。这一版只编译过，并在指令级模拟器里对接按手册写的 LAN9252 模型跑过。
+- [ ] 接真实电机驱动，替换占位实现（第 2 节）。
+- [ ] 实测第 4 节的时间，修正 `app_config.h` 的 `APP_DC_OUT_COPY_NS` / `APP_DC_IN_COPY_NS`。
 - [ ] Vendor ID：0x1337 是 SOES 例程的占位值，量产前需要向 ETG 申请自己的 ID（`app_config.h` 和 ESI 两处）。
-- [ ] 轴数：G474 固件里每个下位机带 2 个电机，目前框架是 1 个轴。
-- [ ] 反馈超时目前只置状态位，是否需要让从站进入 SAFEOP+ERR 由需求决定。
 
-## 9. 目录
+## 7. 目录
 
 ```
 App/
-  app_config.h          所有可调参数（优先级、超时、限幅、身份）
-  app_main.c/.h         启动顺序、1 ms 调度、LED
-  bsp/                  DWT 时基、BASEPRI 临界区、LED、RST#
+  app_config.h          可调参数（启动时序、DC 周期和同步监视门限、身份）
+  app_main.c/.h         LED，由 Freq1kHzTask 每 1 ms 调用
+  rtos/
+    rtos_app_service.c  FreeRTOS 任务：Freq1kHzTask
+  bsp/                  LAN9252 的 SPI 读写、EXTI 分发、断言停机
   ecat/
-    esc_hw_lan9252.c    SOES 硬件层：SPI、CSR 间接访问、PRAM FIFO、中断屏蔽
-    ecat_app.c/.h       SOES 配置、回调、SM2/SYNC0 中断、DC 检查、主循环服务
+    ecat_app.c/.h       EtherCAT 应用层：1 kHz 维护、SM2 事件、SYNC0 事件
+    esc_hw_lan9252.c    SOES 硬件层：CSR 间接访问、PRAM FIFO、复位和中断开关
     objectlist.c        对象字典    utypes.h  对象存储    ecat_options.h  SOES 选项
     esi/                ESI 文件（写 EEPROM 用）
-  motor/
-    motor_cmd.c/.h      命令/反馈缓冲、合法性检查、状态字、反馈超时
-    motor_can.c/.h      bxCAN 收发（只管传输）
-    motor_protocol.c/.h 帧格式（占位）
-Core/, Drivers/, USB_DEVICE/, cmake/   CubeMX 生成；Core/Src/main.c 只在 USER CODE 段调用 App_Init() / App_Run()
+  motor/                电机驱动接口，占位实现
+  utils/                错误码，与 G491_SingleMotor 相同
+Core/, Drivers/, USB_DEVICE/, cmake/   CubeMX 生成；Core/Src/main.c 只在 USER CODE 段调用 RtosApp_Init()
 Middlewares/SOES-3.2.1/                SOES 源码（未修改）
 Documents/                             板子原理图 V3.1（PDF）
 ```
 
 CubeMX 配置以 `Ethercat_SPI.ioc` 为准，重新生成代码不会覆盖 `App/` 和 USER CODE 段。
+重新生成后要核对 `main.c` 里 EXTI0 = 5、EXTI3 = 4，这两个优先级不能改。
 
-## 10. 构建
+## 8. 构建
 
 CMake + Ninja（`CMakePresets.json`），VS Code STM32Cube 扩展可直接构建。也可以手动：
 

@@ -1,16 +1,35 @@
 /**
- * @file    app_main.h
- * @brief   Application entry points, called from main.c (USER CODE sections).
- */
-#ifndef APP_MAIN_H
-#define APP_MAIN_H
+*********************************************************************************************************
+* Copyright (C) 2015-2026 by Tether - All Rights Reserved. *
+*                                                                                                       *
+* This file is part of the project. *
+*                                                                                                       *
+* This file can not be copied and/or distributed without the express permission of the project owner.   *
+*********************************************************************************************************/
 
-#include "stm32f4xx_hal.h"
+/**
+*********************************************************************************************************
+* @file   : app_main.h
+* @author : ssw
+* @date   : 22 Dec 2026
+* @brief  : 应用层1kHz服务，目前只有状态指示灯
+*********************************************************************************************************
+*/
 
-/* After all MX_xxx_Init(): starts the CAN link, the LAN9252 and SOES. */
-void App_Init(SPI_HandleTypeDef * hspi, CAN_HandleTypeDef * hcan);
+#ifndef APP_APP_MAIN_H
+#define APP_APP_MAIN_H
 
-/* Call continuously from the main loop. */
-void App_Run(void);
+/**
+*********************************************************************************************************
+*                                         FUNCTION PROTOTYPES
+*********************************************************************************************************
+*/
 
-#endif /* APP_MAIN_H */
+/**
+*********************************************************************************************************
+* @brief 刷新状态指示灯，Freq1kHzTask每1ms调用一次
+*********************************************************************************************************
+*/
+void App_Frequency1kHzCallBack(void);
+
+#endif /* APP_APP_MAIN_H */

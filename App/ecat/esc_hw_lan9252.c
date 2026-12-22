@@ -4,594 +4,341 @@
  */
 
 /**
- * @file    esc_hw_lan9252.c
- * @brief   SOES hardware layer: Microchip LAN9252 on STM32F407 SPI1.
- *
- * Derived from the SOES raspberrypi-lan9252 port, reworked for the STM32:
- *  - register-level SPI (8-bit, mode 0) with a software chip select;
- *  - RST# pin reset (the original wrote RESET_CTL with the two reset bits
- *    AND-ed together, i.e. 0, so it never reset the chip);
- *  - no heap; process RAM reads never write past the caller's buffer;
- *  - every busy-poll is bounded by a timeout (counted in lan9252_info());
- *  - every ESC_read()/ESC_write() is atomic with respect to the EtherCAT
- *    interrupts (SPI is shared by the main loop and the EXTI handlers).
- *
- * LAN9252 access model (datasheet DS00001909):
- *  - System registers (BYTE_TEST, HW_CFG, ...) are read/written directly
- *    with the SPI READ (0x03) / WRITE (0x02) instructions, 32 bits at a time.
- *  - EtherCAT core registers (< 0x1000) go through ECAT_CSR_DATA/CMD,
- *    1, 2 or 4 bytes per command, naturally aligned.
- *  - Process RAM (>= 0x1000: mailboxes, PDOs) goes through the PRAM read /
- *    write FIFOs.
- */
+*********************************************************************************************************
+* @file   : esc_hw_lan9252.c
+* @author : ssw
+* @date   : 22 Dec 2026
+* @brief  : SOES硬件层：LAN9252经SPI1访问，由SOES的raspberrypi-lan9252移植改写
+*           ESC寄存器(<0x1000)走CSR_CMD/CSR_DATA间接访问，邮箱和PDO(>=0x1000)走PRAM FIFO
+*           1kHz任务和SM2中断共用SPI1，每次CSR访问、每块PRAM访问各自关一次中断，互不插入
+*********************************************************************************************************
+*/
+
+/**
+*********************************************************************************************************
+*                                            INCLUDE FILES
+*********************************************************************************************************
+*/
 #include <string.h>
 
-#include "esc.h"
-#include "esc_hw.h"
-
+#include "FreeRTOS.h"
 #include "app_config.h"
 #include "bsp.h"
+#include "cmsis_os.h"
+#include "esc.h"
+#include "esc_hw.h"
 #include "main.h"
+#include "task.h"
 
-/* ---- SPI instructions --------------------------------------------------- */
-#define LAN_CMD_WRITE               0x02U
-#define LAN_CMD_READ                0x03U   /* <= 30 MHz SCK, no dummy byte */
+/**
+*********************************************************************************************************
+*                                            LOCAL DEFINES
+*********************************************************************************************************
+*/
 
-/* ---- System registers --------------------------------------------------- */
-#define LAN_REG_PRAM_RD_FIFO        0x0000U
-#define LAN_REG_PRAM_WR_FIFO        0x0020U
-#define LAN_REG_ID_REV              0x0050U
-#define LAN_REG_IRQ_CFG             0x0054U
-#define LAN_REG_INT_EN              0x005CU
-#define LAN_REG_BYTE_TEST           0x0064U
-#define LAN_REG_HW_CFG              0x0074U
-#define LAN_REG_ECAT_CSR_DATA       0x0300U
-#define LAN_REG_ECAT_CSR_CMD        0x0304U
-#define LAN_REG_PRAM_RD_ADDR_LEN    0x0308U
-#define LAN_REG_PRAM_RD_CMD         0x030CU
-#define LAN_REG_PRAM_WR_ADDR_LEN    0x0310U
-#define LAN_REG_PRAM_WR_CMD         0x0314U
+// 过程RAM起始地址，低于它的是ESC寄存器
+#define ESC_HW_PRAM_START 0x1000u
+// 查询BUSY/FIFO计数的次数上限，每次约7us，即超时约70us；芯片正常时几us就完成
+// SM2中断里最多连续超时3次，合计须远小于SYNC0周期，否则SPI断线时中断占满CPU，1kHz任务检测不到掉线
+#define ESC_HW_POLL_MAX 10u
 
-#define LAN_BYTE_TEST_VALUE         0x87654321UL
-#define LAN_HW_CFG_READY            (1UL << 27)
-#define LAN_IRQ_CFG_IRQ_EN          (1UL << 8)
-#define LAN_IRQ_CFG_IRQ_TYPE_PP     (1UL << 0)   /* push-pull; POL bit 4 = 0: active low */
-#define LAN_INT_EN_ECAT_EV          (1UL << 0)
+/**
+*********************************************************************************************************
+*                                          GLOBAL VARIABLES
+*********************************************************************************************************
+*/
 
-#define LAN_CSR_CMD_BUSY            (1UL << 31)
-#define LAN_CSR_CMD_READ            (1UL << 30)
-#define LAN_CSR_CMD_SIZE(n)         ((uint32_t)(n) << 16)
+EscHwMaster esc_hw = {
+    .timeout_cnt  = 0u,
+    .timeout_fill = 0xFFu,
+};
 
-#define LAN_PRAM_CMD_BUSY           (1UL << 31)
-#define LAN_PRAM_CMD_ABORT          (1UL << 30)
-#define LAN_PRAM_CMD_AVAIL          (1UL << 0)
-#define LAN_PRAM_CMD_CNT(v)         (((v) >> 8) & 0x1FU)
+/**
+*********************************************************************************************************
+*                                     GLOBAL FUNCTION IMPLEMENTATIONS
+*********************************************************************************************************
+*/
 
-/* Each PRAM FIFO is aliased over 8 DWORD addresses (RD 0x000-0x01C,
- * WR 0x020-0x03C). Bursts stay inside that window, so they are correct
- * whether or not the SPI address auto-increments during a burst. */
-#define LAN_PRAM_BURST_MAX_DWORDS   8U
-
-#define ESC_PRAM_START              0x1000U
-
-/* Minimum SCS# high time between two SPI transactions, in core cycles */
-#define LAN_CS_GAP_CYCLES           20U
-
-static SPI_HandleTypeDef * s_hspi;
-static lan9252_info_t s_info;
-static uint32_t s_alevent_mask;          /* shadow of ESC register 0x0204 */
-static uint32_t s_poll_timeout_cycles;
-
-/* ======================================================================= */
-/* SPI transport                                                           */
-/* ======================================================================= */
-
-static inline void cs_assert(void)
+/**
+*********************************************************************************************************
+* @brief SOES读ESC寄存器或过程RAM，1kHz任务和SM2中断都会调用
+* @note  临界区用带返回值的版本：中断里也能用，退出时恢复进入前的屏蔽级别
+*        SYNC0中断不受临界区影响，它不访问SPI
+*********************************************************************************************************
+*/
+void ESC_read(uint16_t address, void *buf, uint16_t len)
 {
-   Ethercat_SPI_CS_GPIO_Port->BSRR = (uint32_t)Ethercat_SPI_CS_Pin << 16U;
+    uint8_t *dst = buf;
+
+    while (len > 0u)
+    {
+        uint32_t val    = 0u;
+        uint32_t retry  = 0u;
+        uint32_t failed = 0u;
+        uint16_t size   = 0u;
+        uint32_t key    = taskENTER_CRITICAL_FROM_ISR();
+
+        if (address >= ESC_HW_PRAM_START)
+        {
+            // step1: 每块最多8个DWORD，首个DWORD从4字节对齐的地址开始，skip是其中address之前的无效字节数
+            uint8_t        fifo[32];
+            const uint16_t skip   = address & 3u;
+            size                  = (uint16_t)MIN(len, 32u - skip);
+            const uint32_t dwords = (skip + size + 3u) / 4u;
+
+            // step2: 写地址和字节数，启动读，等全部DWORD进FIFO
+            val = ((uint32_t)size << 16) | address;
+            BspSpi_EscWrite(LAN9252_PRAM_RD_ADDR_LEN, &val, 4u);
+            val = LAN9252_PRAM_CMD_BUSY;
+            BspSpi_EscWrite(LAN9252_PRAM_RD_CMD, &val, 4u);
+            do
+            {
+                BspSpi_EscRead(LAN9252_PRAM_RD_CMD, &val, 4u);
+                retry++;
+            } while ((((val >> 8) & 0x1Fu) != dwords) && (retry < ESC_HW_POLL_MAX));
+
+            // step3: 一次读空FIFO；超时则中止，清掉FIFO残留，不影响下一次访问
+            if (((val >> 8) & 0x1Fu) == dwords)
+            {
+                BspSpi_EscRead(LAN9252_PRAM_RD_FIFO, fifo, (uint16_t)(dwords * 4u));
+                memcpy(dst, &fifo[skip], size);
+            }
+            else
+            {
+                val = LAN9252_PRAM_CMD_ABORT;
+                BspSpi_EscWrite(LAN9252_PRAM_RD_CMD, &val, 4u);
+                failed = 1u;
+            }
+        }
+        else
+        {
+            // step1: 每次1/2/4字节，地址须按字节数对齐
+            size = 4u;
+            if (((address & 3u) != 0u) || (len < 4u))
+            {
+                size = 2u;
+            }
+            if (((address & 1u) != 0u) || (len < 2u))
+            {
+                size = 1u;
+            }
+
+            // step2: 启动读，等BUSY清零
+            val = LAN9252_CSR_CMD_BUSY | LAN9252_CSR_CMD_READ | ((uint32_t)size << 16) | address;
+            BspSpi_EscWrite(LAN9252_CSR_CMD, &val, 4u);
+            do
+            {
+                BspSpi_EscRead(LAN9252_CSR_CMD, &val, 4u);
+                retry++;
+            } while (((val & LAN9252_CSR_CMD_BUSY) != 0u) && (retry < ESC_HW_POLL_MAX));
+
+            // step3: 数据在CSR_DATA里靠低字节对齐
+            //        芯片断电时MISO多半一直是0，BUSY也读成0，看不出超时；读到全0时用BYTE_TEST确认芯片在线
+            if ((val & LAN9252_CSR_CMD_BUSY) == 0u)
+            {
+                BspSpi_EscRead(LAN9252_CSR_DATA, &val, 4u);
+                memcpy(dst, &val, size);
+                if (val == 0u)
+                {
+                    BspSpi_EscRead(LAN9252_BYTE_TEST, &val, 4u);
+                    failed = (val != LAN9252_BYTE_TEST_VALUE) ? 1u : 0u;
+                }
+            }
+            else
+            {
+                failed = 1u;
+            }
+        }
+
+        // step4: 失败时的填充值每次取反。SOES的ESC_SMenable/ESC_SMdisable会一直回读到某一位变成0或1，
+        //        填固定值会让其中一个死循环：退出OP时先关SM2再失能电机，卡在这里电机就停不下来
+        if (failed != 0u)
+        {
+            esc_hw.timeout_cnt++;
+            esc_hw.timeout_fill = (uint8_t)~esc_hw.timeout_fill;
+            memset(dst, esc_hw.timeout_fill, size);
+        }
+
+        taskEXIT_CRITICAL_FROM_ISR(key);
+
+        address = (uint16_t)(address + size);
+        dst     = dst + size;
+        len     = (uint16_t)(len - size);
+    }
 }
 
-static inline void cs_release(void)
+/**
+*********************************************************************************************************
+* @brief SOES写ESC寄存器或过程RAM，分块和临界区同ESC_read
+*********************************************************************************************************
+*/
+void ESC_write(uint16_t address, void *buf, uint16_t len)
 {
-   Ethercat_SPI_CS_GPIO_Port->BSRR = Ethercat_SPI_CS_Pin;
+    const uint8_t *src = buf;
 
-   uint32_t start = bsp_cycles();
-   while (!bsp_elapsed(start, LAN_CS_GAP_CYCLES))
-   {
-   }
+    while (len > 0u)
+    {
+        uint32_t val   = 0u;
+        uint32_t retry = 0u;
+        uint16_t size  = 0u;
+        uint32_t key   = taskENTER_CRITICAL_FROM_ISR();
+
+        if (address >= ESC_HW_PRAM_START)
+        {
+            // step1: 每块最多8个DWORD，address之前的无效字节补0，芯片按地址和字节数忽略它们
+            uint8_t        fifo[32] = {0u};
+            const uint16_t skip     = address & 3u;
+            size                    = (uint16_t)MIN(len, 32u - skip);
+            const uint32_t dwords   = (skip + size + 3u) / 4u;
+            memcpy(&fifo[skip], src, size);
+
+            // step2: 写地址和字节数，启动写；上一次写完FIFO已空，能放16个DWORD，不用先查空位
+            val = ((uint32_t)size << 16) | address;
+            BspSpi_EscWrite(LAN9252_PRAM_WR_ADDR_LEN, &val, 4u);
+            val = LAN9252_PRAM_CMD_BUSY;
+            BspSpi_EscWrite(LAN9252_PRAM_WR_CMD, &val, 4u);
+            BspSpi_EscWrite(LAN9252_PRAM_WR_FIFO, fifo, (uint16_t)(dwords * 4u));
+
+            // step3: 等FIFO全部写进过程RAM；超时则中止，不影响下一次访问
+            do
+            {
+                BspSpi_EscRead(LAN9252_PRAM_WR_CMD, &val, 4u);
+                retry++;
+            } while (((val & LAN9252_PRAM_CMD_BUSY) != 0u) && (retry < ESC_HW_POLL_MAX));
+            if ((val & LAN9252_PRAM_CMD_BUSY) != 0u)
+            {
+                val = LAN9252_PRAM_CMD_ABORT;
+                BspSpi_EscWrite(LAN9252_PRAM_WR_CMD, &val, 4u);
+                esc_hw.timeout_cnt++;
+            }
+        }
+        else
+        {
+            // step1: 每次1/2/4字节，地址须按字节数对齐
+            size = 4u;
+            if (((address & 3u) != 0u) || (len < 4u))
+            {
+                size = 2u;
+            }
+            if (((address & 1u) != 0u) || (len < 2u))
+            {
+                size = 1u;
+            }
+
+            // step2: 先写数据再启动写，等BUSY清零
+            memcpy(&val, src, size);
+            BspSpi_EscWrite(LAN9252_CSR_DATA, &val, 4u);
+            val = LAN9252_CSR_CMD_BUSY | ((uint32_t)size << 16) | address;
+            BspSpi_EscWrite(LAN9252_CSR_CMD, &val, 4u);
+            do
+            {
+                BspSpi_EscRead(LAN9252_CSR_CMD, &val, 4u);
+                retry++;
+            } while (((val & LAN9252_CSR_CMD_BUSY) != 0u) && (retry < ESC_HW_POLL_MAX));
+            if ((val & LAN9252_CSR_CMD_BUSY) != 0u)
+            {
+                esc_hw.timeout_cnt++;
+            }
+        }
+
+        taskEXIT_CRITICAL_FROM_ISR(key);
+
+        address = (uint16_t)(address + size);
+        src     = src + size;
+        len     = (uint16_t)(len - size);
+    }
 }
 
-/* Full-duplex transfer, one byte in flight at a time: an interrupt between
- * two bytes only stretches the clock, it can never overrun the receiver.
- * tx == NULL sends zeros, rx == NULL discards. tx and rx may alias. */
-static void spi_xfer(const uint8_t * tx, uint8_t * rx, uint32_t len)
+/**
+*********************************************************************************************************
+* @brief ecat_slv_init()要求提供的硬件初始化，芯片在此之前已由EscHw_Init()启动
+*********************************************************************************************************
+*/
+void ESC_init(const esc_cfg_t *cfg)
 {
-   SPI_TypeDef * spi = s_hspi->Instance;
-
-   for (uint32_t i = 0U; i < len; i++)
-   {
-      while ((spi->SR & SPI_SR_TXE) == 0U)
-      {
-      }
-      *(__IO uint8_t *)&spi->DR = (tx != NULL) ? tx[i] : 0x00U;
-
-      while ((spi->SR & SPI_SR_RXNE) == 0U)
-      {
-      }
-      uint8_t byte = *(__IO uint8_t *)&spi->DR;
-      if (rx != NULL)
-      {
-         rx[i] = byte;
-      }
-   }
-
-   while ((spi->SR & SPI_SR_BSY) != 0U)
-   {
-   }
+    (void)cfg;
 }
 
-static uint32_t lan_read32(uint16_t addr)
+/**
+*********************************************************************************************************
+* @brief 复位LAN9252并打开IRQ引脚
+*********************************************************************************************************
+*/
+ErrorCode EscHw_Init(void)
 {
-   uint8_t buf[7] = { LAN_CMD_READ, (uint8_t)(addr >> 8), (uint8_t)addr, 0U, 0U, 0U, 0U };
+    uint32_t val = 0u;
 
-   cs_assert();
-   spi_xfer(buf, buf, sizeof(buf));
-   cs_release();
+    // step1: 使能SPI1，读DR再读SR清掉残留数据和溢出标志，释放CS
+    SPI1->CR1 |= SPI_CR1_SPE;
+    (void)SPI1->DR;
+    (void)SPI1->SR;
+    HAL_GPIO_WritePin(Ethercat_SPI_CS_GPIO_Port, Ethercat_SPI_CS_Pin, GPIO_PIN_SET);
 
-   return (uint32_t)buf[3] | ((uint32_t)buf[4] << 8) |
-          ((uint32_t)buf[5] << 16) | ((uint32_t)buf[6] << 24);
+    // step2: 用RST#复位，MCU单独重启时LAN9252还留着上次的状态
+    HAL_GPIO_WritePin(Ethercat_RST_GPIO_Port, Ethercat_RST_Pin, GPIO_PIN_RESET);
+    osDelay(pdMS_TO_TICKS(APP_ESC_RESET_PULSE_MS));
+    HAL_GPIO_WritePin(Ethercat_RST_GPIO_Port, Ethercat_RST_Pin, GPIO_PIN_SET);
+    osDelay(pdMS_TO_TICKS(APP_ESC_RESET_WAIT_MS));
+
+    // step3: 等BYTE_TEST读对，再等READY置位，BYTE_TEST不对时读到的READY没有意义
+    const uint32_t start = HAL_GetTick();
+    BspSpi_EscRead(LAN9252_BYTE_TEST, &val, 4u);
+    while (val != LAN9252_BYTE_TEST_VALUE)
+    {
+        if ((HAL_GetTick() - start) > APP_ESC_READY_TIMEOUT_MS)
+        {
+            return ERR_TIMEOUT;
+        }
+        osDelay(pdMS_TO_TICKS(1));
+        BspSpi_EscRead(LAN9252_BYTE_TEST, &val, 4u);
+    }
+    BspSpi_EscRead(LAN9252_HW_CFG, &val, 4u);
+    while ((val & LAN9252_HW_CFG_READY) == 0u)
+    {
+        if ((HAL_GetTick() - start) > APP_ESC_READY_TIMEOUT_MS)
+        {
+            return ERR_TIMEOUT;
+        }
+        osDelay(pdMS_TO_TICKS(1));
+        BspSpi_EscRead(LAN9252_HW_CFG, &val, 4u);
+    }
+
+    // step4: AL事件屏蔽寄存器复位值是全部放行，先清0再打开IRQ引脚；SM2由EscHw_InterruptEnable放行
+    ESC_ALeventmaskwrite(0u);
+    val = LAN9252_IRQ_CFG_IRQ_EN | LAN9252_IRQ_CFG_PUSH_PULL;
+    BspSpi_EscWrite(LAN9252_IRQ_CFG, &val, 4u);
+    val = LAN9252_INT_EN_ECAT;
+    BspSpi_EscWrite(LAN9252_INT_EN, &val, 4u);
+    return ERR_SUCCESS;
 }
 
-static void lan_write32(uint16_t addr, uint32_t val)
+/**
+*********************************************************************************************************
+* @brief 进SAFEOP时放行SM2事件和SYNC0中断
+* @note  IRQ引脚只放行SM2，其余AL事件(AL控制、邮箱、看门狗)由1kHz任务查询
+*        SYNC0走自己的引脚，不经过AL事件寄存器(ESI的ConfigData里0x0151=0x66)，在NVIC里开关
+*********************************************************************************************************
+*/
+void EscHw_InterruptEnable(uint32_t mask)
 {
-   uint8_t buf[7] =
-   {
-      LAN_CMD_WRITE, (uint8_t)(addr >> 8), (uint8_t)addr,
-      (uint8_t)val, (uint8_t)(val >> 8), (uint8_t)(val >> 16), (uint8_t)(val >> 24)
-   };
+    ESC_ALeventmaskwrite(mask & ESCREG_ALEVENT_SM2);
 
-   cs_assert();
-   spi_xfer(buf, NULL, sizeof(buf));
-   cs_release();
+    if ((mask & ESCREG_ALEVENT_DC_SYNC0) != 0u)
+    {
+        __HAL_GPIO_EXTI_CLEAR_IT(Ethercat_SYNC0_Pin);
+        HAL_NVIC_ClearPendingIRQ(Ethercat_SYNC0_EXTI_IRQn);
+        HAL_NVIC_EnableIRQ(Ethercat_SYNC0_EXTI_IRQn);
+    }
 }
 
-/* Poll a register until all bits in 'mask' read 0. false on timeout. */
-static bool lan_wait_clear(uint16_t reg, uint32_t mask)
+/**
+*********************************************************************************************************
+* @brief 退到PREOP及以下时关闭SM2事件和SYNC0中断，SOES总是一次全关
+*********************************************************************************************************
+*/
+void EscHw_InterruptDisable(uint32_t mask)
 {
-   uint32_t start = bsp_cycles();
-
-   while ((lan_read32(reg) & mask) != 0U)
-   {
-      if (bsp_elapsed(start, s_poll_timeout_cycles))
-      {
-         s_info.spi_timeouts++;
-         return false;
-      }
-   }
-   return true;
-}
-
-/* ======================================================================= */
-/* EtherCAT core registers (indirect CSR access)                            */
-/* ======================================================================= */
-
-static void csr_read(uint16_t addr, uint8_t * dst, uint8_t len)
-{
-   uint32_t val = 0U;
-
-   lan_write32(LAN_REG_ECAT_CSR_CMD,
-               LAN_CSR_CMD_BUSY | LAN_CSR_CMD_READ | LAN_CSR_CMD_SIZE(len) | addr);
-   if (lan_wait_clear(LAN_REG_ECAT_CSR_CMD, LAN_CSR_CMD_BUSY))
-   {
-      val = lan_read32(LAN_REG_ECAT_CSR_DATA);
-   }
-   memcpy(dst, &val, len);   /* data is right-aligned in CSR_DATA */
-}
-
-static void csr_write(uint16_t addr, const uint8_t * src, uint8_t len)
-{
-   uint32_t val = 0U;
-
-   memcpy(&val, src, len);
-   lan_write32(LAN_REG_ECAT_CSR_DATA, val);
-   lan_write32(LAN_REG_ECAT_CSR_CMD,
-               LAN_CSR_CMD_BUSY | LAN_CSR_CMD_SIZE(len) | addr);
-   (void)lan_wait_clear(LAN_REG_ECAT_CSR_CMD, LAN_CSR_CMD_BUSY);
-}
-
-/* Largest access the CSR interface accepts at this address: 1, 2 or 4
- * bytes, naturally aligned (datasheet table "CSR address vs size"). */
-static uint8_t csr_chunk(uint16_t addr, uint16_t len)
-{
-   if (((addr & 1U) != 0U) || (len == 1U))
-   {
-      return 1U;
-   }
-   if (((addr & 2U) != 0U) || (len < 4U))
-   {
-      return 2U;
-   }
-   return 4U;
-}
-
-/* ======================================================================= */
-/* Process RAM (PRAM FIFOs)                                                */
-/* ======================================================================= */
-
-static bool pram_start(uint16_t cmd_reg, uint16_t addr_len_reg, uint16_t addr, uint16_t len)
-{
-   /* Abort anything left over (e.g. after a timeout) and wait until idle */
-   lan_write32(cmd_reg, LAN_PRAM_CMD_ABORT);
-   if (!lan_wait_clear(cmd_reg, LAN_PRAM_CMD_BUSY))
-   {
-      return false;
-   }
-   lan_write32(addr_len_reg, ((uint32_t)len << 16) | addr);
-   lan_write32(cmd_reg, LAN_PRAM_CMD_BUSY);
-   return true;
-}
-
-/* Wait for data (read FIFO) or space (write FIFO). Returns the number of
- * DWORDs available, 0 on timeout. */
-static uint32_t pram_wait_avail(uint16_t cmd_reg)
-{
-   uint32_t start = bsp_cycles();
-
-   for (;;)
-   {
-      uint32_t val = lan_read32(cmd_reg);
-      if (((val & LAN_PRAM_CMD_AVAIL) != 0U) && (LAN_PRAM_CMD_CNT(val) > 0U))
-      {
-         return LAN_PRAM_CMD_CNT(val);
-      }
-      if (bsp_elapsed(start, s_poll_timeout_cycles))
-      {
-         s_info.spi_timeouts++;
-         return 0U;
-      }
-   }
-}
-
-static void pram_read(uint16_t addr, uint8_t * dst, uint16_t len)
-{
-   static const uint8_t hdr[3] =
-   {
-      LAN_CMD_READ, (uint8_t)(LAN_REG_PRAM_RD_FIFO >> 8), (uint8_t)LAN_REG_PRAM_RD_FIFO
-   };
-   /* The first DWORD starts at addr & ~3: skip the bytes in front of addr */
-   uint32_t skip = addr & 3U;
-   uint32_t dwords = (skip + len + 3U) / 4U;
-   uint16_t done = 0U;
-
-   if (!pram_start(LAN_REG_PRAM_RD_CMD, LAN_REG_PRAM_RD_ADDR_LEN, addr, len))
-   {
-      memset(dst, 0, len);
-      return;
-   }
-
-   while (dwords > 0U)
-   {
-      uint32_t n = pram_wait_avail(LAN_REG_PRAM_RD_CMD);
-      if (n == 0U)
-      {
-         memset(&dst[done], 0, (size_t)(len - done));
-         lan_write32(LAN_REG_PRAM_RD_CMD, LAN_PRAM_CMD_ABORT);
-         return;
-      }
-      n = MIN(n, dwords);
-      n = MIN(n, LAN_PRAM_BURST_MAX_DWORDS);
-
-      cs_assert();
-      spi_xfer(hdr, NULL, sizeof(hdr));
-      for (uint32_t i = 0U; i < n; i++)
-      {
-         uint8_t dw[4];
-         spi_xfer(NULL, dw, sizeof(dw));
-         for (uint32_t b = skip; (b < 4U) && (done < len); b++)
-         {
-            dst[done++] = dw[b];
-         }
-         skip = 0U;
-      }
-      cs_release();
-
-      dwords -= n;
-   }
-}
-
-static void pram_write(uint16_t addr, const uint8_t * src, uint16_t len)
-{
-   static const uint8_t hdr[3] =
-   {
-      LAN_CMD_WRITE, (uint8_t)(LAN_REG_PRAM_WR_FIFO >> 8), (uint8_t)LAN_REG_PRAM_WR_FIFO
-   };
-   uint32_t skip = addr & 3U;
-   uint32_t dwords = (skip + len + 3U) / 4U;
-   uint16_t done = 0U;
-
-   if (!pram_start(LAN_REG_PRAM_WR_CMD, LAN_REG_PRAM_WR_ADDR_LEN, addr, len))
-   {
-      return;
-   }
-
-   while (dwords > 0U)
-   {
-      uint32_t n = pram_wait_avail(LAN_REG_PRAM_WR_CMD);
-      if (n == 0U)
-      {
-         lan_write32(LAN_REG_PRAM_WR_CMD, LAN_PRAM_CMD_ABORT);
-         return;
-      }
-      n = MIN(n, dwords);
-      n = MIN(n, LAN_PRAM_BURST_MAX_DWORDS);
-
-      cs_assert();
-      spi_xfer(hdr, NULL, sizeof(hdr));
-      for (uint32_t i = 0U; i < n; i++)
-      {
-         uint8_t dw[4] = { 0U, 0U, 0U, 0U };
-         for (uint32_t b = skip; (b < 4U) && (done < len); b++)
-         {
-            dw[b] = src[done++];
-         }
-         skip = 0U;
-         spi_xfer(dw, NULL, sizeof(dw));
-      }
-      cs_release();
-
-      dwords -= n;
-   }
-
-   /* Let the FIFO drain into process RAM before the next PRAM command,
-    * which starts with an abort. */
-   (void)lan_wait_clear(LAN_REG_PRAM_WR_CMD, LAN_PRAM_CMD_BUSY);
-}
-
-/* ======================================================================= */
-/* SOES hardware interface                                                 */
-/* ======================================================================= */
-
-static void alevent_refresh(void)
-{
-   uint32_t ev;
-
-   csr_read(ESCREG_ALEVENT, (uint8_t *)&ev, sizeof(ev));
-   CC_ATOMIC_SET(ESCvar.ALevent, etohl(ev));
-}
-
-static void alevent_mask_write(void)
-{
-   uint32_t mask = htoel(s_alevent_mask);
-
-   csr_write(ESCREG_ALEVENTMASK, (const uint8_t *)&mask, sizeof(mask));
-}
-
-/** ESC read function used by the slave stack.
- *
- * Like the ET1100, which returns the AL event register with every access,
- * ESCvar.ALevent is refreshed after each call; SOES relies on that.
- */
-void ESC_read(uint16_t address, void * buf, uint16_t len)
-{
-   uint8_t * dst = buf;
-   const bool is_alevent_read = (address == ESCREG_ALEVENT) && (len == 4U);
-   uint32_t key;
-
-   if (s_hspi == NULL)
-   {
-      memset(buf, 0, len);
-      return;
-   }
-
-   key = bsp_irq_lock(APP_IRQ_PRIO_ESC);
-
-   if (len > 0U)
-   {
-      if (address >= ESC_PRAM_START)
-      {
-         pram_read(address, dst, len);
-      }
-      else
-      {
-         while (len > 0U)
-         {
-            uint8_t n = csr_chunk(address, len);
-            csr_read(address, dst, n);
-            address += n;
-            dst += n;
-            len -= n;
-         }
-      }
-   }
-
-   if (is_alevent_read)
-   {
-      /* The caller just read the AL event register itself */
-      uint32_t ev;
-      memcpy(&ev, buf, sizeof(ev));
-      CC_ATOMIC_SET(ESCvar.ALevent, etohl(ev));
-   }
-   else
-   {
-      alevent_refresh();
-   }
-
-   bsp_irq_unlock(key);
-}
-
-/** ESC write function used by the slave stack. */
-void ESC_write(uint16_t address, void * buf, uint16_t len)
-{
-   const uint8_t * src = buf;
-   uint32_t key;
-
-   if (s_hspi == NULL)
-   {
-      return;
-   }
-
-   key = bsp_irq_lock(APP_IRQ_PRIO_ESC);
-
-   if (len > 0U)
-   {
-      if (address >= ESC_PRAM_START)
-      {
-         pram_write(address, src, len);
-      }
-      else
-      {
-         while (len > 0U)
-         {
-            uint8_t n = csr_chunk(address, len);
-            csr_write(address, src, n);
-            address += n;
-            src += n;
-            len -= n;
-         }
-      }
-   }
-
-   alevent_refresh();
-
-   bsp_irq_unlock(key);
-}
-
-/** Hardware reset through RST#. Busy-waits on the cycle counter, so it
- *  does not depend on SysTick. */
-void ESC_reset(void)
-{
-   bsp_esc_reset_assert();
-   bsp_delay_us(APP_ESC_RESET_PULSE_US);
-   bsp_esc_reset_release();
-   bsp_delay_us(APP_ESC_RESET_WAIT_US);
-}
-
-bool lan9252_hw_init(SPI_HandleTypeDef * hspi)
-{
-   uint32_t start;
-
-   s_hspi = hspi;
-   s_poll_timeout_cycles = bsp_us_to_cycles(APP_ESC_SPI_POLL_TIMEOUT_US);
-   s_info.present = false;
-   s_info.id_rev = 0U;
-
-   /* MX_SPI1_Init() configured SPI1; HAL only sets SPE on its first own
-    * transfer and this driver does not use HAL transfers. */
-   __HAL_SPI_ENABLE(hspi);
-   (void)hspi->Instance->DR;    /* drop stale RX data */
-   (void)hspi->Instance->SR;
-   cs_release();
-
-   ESC_reset();
-
-   /* SPI reachable: BYTE_TEST reads a fixed pattern once the chip is out
-    * of reset. Only after that is HW_CFG.READY meaningful. */
-   start = HAL_GetTick();
-   while (lan_read32(LAN_REG_BYTE_TEST) != LAN_BYTE_TEST_VALUE)
-   {
-      if ((HAL_GetTick() - start) > APP_ESC_READY_TIMEOUT_MS)
-      {
-         return false;
-      }
-      bsp_delay_us(100U);
-   }
-   while ((lan_read32(LAN_REG_HW_CFG) & LAN_HW_CFG_READY) == 0U)
-   {
-      if ((HAL_GetTick() - start) > APP_ESC_READY_TIMEOUT_MS)
-      {
-         return false;
-      }
-      bsp_delay_us(100U);
-   }
-
-   s_info.id_rev = lan_read32(LAN_REG_ID_REV);
-
-   /* The AL event mask resets to "all events". Mask everything: the
-    * IRQ pin must only report the events the EXTI handler clears (SM2/SM3,
-    * watchdog); SOES enables them through ESC_interrupt_enable(). All
-    * other events are polled by ecat_slv_poll(). */
-   s_alevent_mask = 0U;
-   alevent_mask_write();
-
-   /* IRQ pin: push-pull, active low, enabled; source = EtherCAT events */
-   lan_write32(LAN_REG_IRQ_CFG, LAN_IRQ_CFG_IRQ_EN | LAN_IRQ_CFG_IRQ_TYPE_PP);
-   lan_write32(LAN_REG_INT_EN, LAN_INT_EN_ECAT_EV);
-
-   s_info.present = true;
-   return true;
-}
-
-/** Called by ecat_slv_init(). The chip is normally brought up earlier by
- *  lan9252_hw_init(); this only covers callers that skip that step. */
-void ESC_init(const esc_cfg_t * config)
-{
-   if (!s_info.present && (config != NULL) && (config->user_arg != NULL))
-   {
-      (void)lan9252_hw_init((SPI_HandleTypeDef *)config->user_arg);
-   }
-}
-
-const lan9252_info_t * lan9252_info(void)
-{
-   return &s_info;
-}
-
-bool lan9252_irq_asserted(void)
-{
-   return HAL_GPIO_ReadPin(Ethercat_IRQ_GPIO_Port, Ethercat_IRQ_Pin) == GPIO_PIN_RESET;
-}
-
-uint32_t lan9252_alevent_mask(void)
-{
-   return s_alevent_mask;
-}
-
-/** Enable interrupt sources on request of the stack (ESC_startinput()).
- *
- * SM2/SM3 go to the AL event mask (-> IRQ pin, EXTI0). SYNC0 has its own
- * pin (EXTI3) and is not mapped to the AL event register (ESC 0x0151
- * bit 3 = 0 in the ESI ConfigData), so it is switched at the NVIC.
- */
-void ESC_interrupt_enable(uint32_t mask)
-{
-   uint32_t key = bsp_irq_lock(APP_IRQ_PRIO_ESC);
-   uint32_t events = mask & (ESCREG_ALEVENT_SM2 | ESCREG_ALEVENT_SM3);
-
-   if ((events & ESCREG_ALEVENT_SM2) != 0U)
-   {
-      /* Process data watchdog only matters when there are outputs */
-      events |= ESCREG_ALEVENT_WD;
-   }
-   s_alevent_mask |= events;
-   alevent_mask_write();
-
-   if ((mask & ESCREG_ALEVENT_DC_SYNC0) != 0U)
-   {
-      __HAL_GPIO_EXTI_CLEAR_IT(Ethercat_SYNC0_Pin);
-      HAL_NVIC_ClearPendingIRQ(Ethercat_SYNC0_EXTI_IRQn);
-      HAL_NVIC_EnableIRQ(Ethercat_SYNC0_EXTI_IRQn);
-   }
-
-   bsp_irq_unlock(key);
-}
-
-/** Disable interrupt sources on request of the stack (ESC_stopinput()). */
-void ESC_interrupt_disable(uint32_t mask)
-{
-   uint32_t key = bsp_irq_lock(APP_IRQ_PRIO_ESC);
-   uint32_t events = mask & (ESCREG_ALEVENT_SM2 | ESCREG_ALEVENT_SM3);
-
-   if ((events & ESCREG_ALEVENT_SM2) != 0U)
-   {
-      events |= ESCREG_ALEVENT_WD;
-   }
-   s_alevent_mask &= ~events;
-   alevent_mask_write();
-
-   if ((mask & ESCREG_ALEVENT_DC_SYNC0) != 0U)
-   {
-      HAL_NVIC_DisableIRQ(Ethercat_SYNC0_EXTI_IRQn);
-   }
-
-   bsp_irq_unlock(key);
+    (void)mask;
+    HAL_NVIC_DisableIRQ(Ethercat_SYNC0_EXTI_IRQn);
+    ESC_ALeventmaskwrite(0u);
 }

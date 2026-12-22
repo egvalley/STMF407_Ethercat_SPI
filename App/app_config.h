@@ -1,71 +1,72 @@
 /**
- * @file    app_config.h
- * @brief   Compile-time configuration of the EtherCAT <-> motor board bridge.
- *
- * Everything that is a board, timing or integration decision lives here so
- * it can be reviewed in one place. Values marked TODO are placeholders that
- * must be agreed with the motor board / the EtherCAT master configuration.
- */
-#ifndef APP_CONFIG_H
-#define APP_CONFIG_H
+*********************************************************************************************************
+* Copyright (C) 2015-2026 by Tether - All Rights Reserved. *
+*                                                                                                       *
+* This file is part of the project. *
+*                                                                                                       *
+* This file can not be copied and/or distributed without the express permission of the project owner.   *
+*********************************************************************************************************/
 
-/* ------------------------------------------------------------------------
- * Interrupt priorities (NVIC preemption priority, 0 = most urgent).
- *
- * CubeMX generates the NVIC setup from Ethercat_SPI.ioc; the values are
- * repeated here because the code masks interrupts by priority (BASEPRI)
- * and has to know which levels it shuts out. Keep both in sync.
- * ---------------------------------------------------------------------- */
-#define APP_IRQ_PRIO_CAN_RX             1U  /* CAN1_RX0: motor feedback frames     */
-#define APP_IRQ_PRIO_ESC                2U  /* EXTI0 LAN9252 IRQ, EXTI3 SYNC0       */
-#define APP_IRQ_PRIO_CAN_SCE            3U  /* CAN1_SCE: error state changes       */
-#define APP_IRQ_PRIO_USB                5U  /* OTG_FS                              */
-                                            /* SysTick: 15 (TICK_INT_PRIORITY)     */
+/**
+*********************************************************************************************************
+* @file   : app_config.h
+* @author : ssw
+* @date   : 22 Dec 2026
+* @brief  : 全工程配置：LAN9252启动时序、DC同步监视门限、设备标识
+*           标TODO的是占位值，量产前必须改
+*********************************************************************************************************
+*/
 
-/* ------------------------------------------------------------------------
- * LAN9252 bring-up
- * ---------------------------------------------------------------------- */
-#define APP_ESC_RESET_PULSE_US          2000U   /* RST# low time                       */
-#define APP_ESC_RESET_WAIT_US           10000U  /* after RST# release (RC on the board)*/
-#define APP_ESC_READY_TIMEOUT_MS        100U    /* BYTE_TEST and HW_CFG.READY polling  */
-#define APP_ESC_EEPROM_TIMEOUT_MS       500U    /* DL status "PDI operational" at boot */
-#define APP_ESC_RETRY_PERIOD_MS         1000U   /* retry while chip/EEPROM not ready   */
-#define APP_ESC_SPI_POLL_TIMEOUT_US     1000U   /* one CSR / PRAM busy-poll            */
+#ifndef APP_APP_CONFIG_H
+#define APP_APP_CONFIG_H
 
-/* ------------------------------------------------------------------------
- * EtherCAT runtime
- * ---------------------------------------------------------------------- */
-#define APP_ECAT_POLL_PERIOD_MS         1U      /* ecat_slv_poll() in the main loop    */
-#define APP_IRQ_STUCK_US                500U    /* IRQ line low this long -> re-kick   */
+/**
+*********************************************************************************************************
+*                                          LAN9252启动与在线检查
+*********************************************************************************************************
+*/
+// RST#低电平时间 [ms]，手册要求>=200us
+#define APP_ESC_RESET_PULSE_MS 2u
+// RST#释放后等待 [ms]，板上RC约1ms，芯片初始化约0.8ms
+#define APP_ESC_RESET_WAIT_MS 10u
+// 等BYTE_TEST正确且HW_CFG.READY置位的超时 [ms]
+#define APP_ESC_READY_TIMEOUT_MS 100u
+// 芯片无应答时，每隔这么久重新复位一次 [ms]
+#define APP_ESC_RETRY_PERIOD_MS 1000u
+// IRQ_CFG连续读错这么多次判定芯片掉线或被复位过，1kHz任务每拍查一次
+#define APP_ESC_LOST_CNT_MAX 3u
 
-/* SYNC0 cycle times accepted in DC mode (ESC 0x09A0). The lower bound is
- * set by the SPI throughput at 10.5 MHz: one cycle costs roughly 150 us
- * of SPI traffic (RxPDO read, TxPDO write, AL event reads). */
-#define APP_DC_MIN_CYCLE_NS             500000UL
-#define APP_DC_MAX_CYCLE_NS             10000000UL
-#define APP_SYNC_ERROR_LIMIT_DEFAULT    4U      /* 0x10F1:02                           */
+/**
+*********************************************************************************************************
+*                                               DC同步
+*********************************************************************************************************
+*/
+// 接受的SYNC0周期范围 [ns]，超出则拒绝进SAFEOP
+#define APP_DC_CYCLE_MIN_NS 500000u
+#define APP_DC_CYCLE_MAX_NS 10000000u
+// 以下两个时间告诉主站怎么安排SYNC0的相位，按SPI 10.5MHz估算并留了余量 TODO: 上板实测修正
+// 帧到达到指令锁存完 [ns]，0x1C32:06；SYNC0须比帧晚这么久，否则指令要到下一个SYNC0才执行
+#define APP_DC_OUT_COPY_NS 200000u
+// SYNC0到TxPDO写完 [ns]，0x1C33:06；下一帧须比SYNC0晚这么久，否则主站读到的是上一周期的反馈
+#define APP_DC_IN_COPY_NS 150000u
+// 丢帧计数上限，0x10F1:02的默认值，主站可改；每丢一帧+3，每收一帧-1，默认连续丢2帧报错
+#define APP_SYNC_ERROR_LIMIT 4u
+// OP态下超过这么久没有SYNC0则报错 [ms]
+// 进OP后还没执行过指令：电机是失能的，主站激活DC后约100ms才发出第一个SYNC0，等久一点
+#define APP_SYNC0_START_MS 200u
+// 已经执行过指令：电机会一直保持最后的设定值，要尽快停；取最长周期的3倍
+#define APP_SYNC0_LOST_MS 30u
 
-/* ------------------------------------------------------------------------
- * Motor link (CAN1, classic CAN 1 Mbit/s)
- * ---------------------------------------------------------------------- */
-#define APP_MOTOR_NODE_ID_DEFAULT       1U      /* 0x8000:06, TODO: agree with board   */
-#define APP_MOTOR_FB_TIMEOUT_MS_DEFAULT 50U     /* 0x8000:05                           */
+/**
+*********************************************************************************************************
+*                          设备标识(与ecat/esi/STM32F407_LAN9252.xml一致)
+*********************************************************************************************************
+*/
+#define APP_ECAT_VENDOR_ID    0x00001337u  // TODO: 换成自己的ETG厂商ID
+#define APP_ECAT_PRODUCT_CODE 0x0000F407u
+#define APP_ECAT_REVISION     0x00000002u  // PDO布局或同步方式改变时+1，主站按它选ESI
+#define APP_DEVICE_NAME       "STM32F407 LAN9252 EtherCAT Slave"
+#define APP_HW_VERSION        "V3.1"
+#define APP_SW_VERSION        "0.2.0"
 
-/* Limits used by the command validity check (0x8000:01..04).
- * TODO: replace with the real limits of the axis. */
-#define APP_MOTOR_POS_MIN_DEFAULT       (-1000.0f)  /* rad   */
-#define APP_MOTOR_POS_MAX_DEFAULT       (1000.0f)   /* rad   */
-#define APP_MOTOR_VEL_MAX_DEFAULT       (100.0f)    /* rad/s */
-#define APP_MOTOR_TRQ_MAX_DEFAULT       (10000.0f)  /* mNm   */
-
-/* ------------------------------------------------------------------------
- * Identity (must match the ESI file App/ecat/esi/STM32F407_LAN9252_MotorBridge.xml)
- * ---------------------------------------------------------------------- */
-#define APP_ECAT_VENDOR_ID              0x00001337UL /* TODO: own ETG vendor ID  */
-#define APP_ECAT_PRODUCT_CODE           0x0000F407UL
-#define APP_ECAT_REVISION               0x00000001UL
-#define APP_DEVICE_NAME                 "STM32F407 LAN9252 Motor Bridge"
-#define APP_HW_VERSION                  "V3.1"
-#define APP_SW_VERSION                  "0.1.0"
-
-#endif /* APP_CONFIG_H */
+#endif /* APP_APP_CONFIG_H */

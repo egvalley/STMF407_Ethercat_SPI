@@ -1,22 +1,22 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  ESI for the STM32F407 + LAN9252 motor bridge (SOES 3.2.1).
+  STM32F407 + LAN9252 EtherCAT从站的ESI，主站按它配置从站，也由它生成EEPROM内容
 
-  Must stay consistent with:
-    App/app_config.h        identity (vendor, product code, revision)
-    App/ecat/ecat_options.h SyncManager addresses / control bytes
-    App/ecat/objectlist.c   PDO mapping 0x1600 / 0x1A00
+  约束(改动时人工核对)：
+    1.厂商ID、产品码、版本号      须与App/app_config.h一致
+    2.<Sm>的地址、长度、控制字节  须与App/ecat/ecat_options.h一致
+    3.<RxPdo>/<TxPdo>             须与App/ecat/objectlist.c的0x1600/0x1A00一致
+    4.改过本文件后要重新写EEPROM，PDO布局或同步方式改变时版本号+1
 
-  EEPROM ConfigData = ESC registers loaded at power-up:
-    0x0140 PDI control       0x80    SPI
-    0x0141 ESC configuration 0x06    enhanced link detection, DC SYNC out unit on
-    0x0150 PDI configuration 0x00
-    0x0151 SYNC/LATCH config 0x66    SYNC0 and SYNC1 = push-pull active-high
-                                     outputs, not mapped to the AL event register
-    0x0982 SYNC pulse length 0x03E8  1000 x 10 ns = 10 us
-    0x0152 ext. PDI config   0x0000
+  ConfigData，LAN9252上电时从EEPROM加载：
+    0x0140 = 0x80    PDI为SPI
+    0x0141 = 0x06    打开增强链路检测和DC SYNC输出单元
+    0x0150 = 0x00
+    0x0151 = 0x66    SYNC0/SYNC1推挽输出、高有效，不接到AL事件寄存器；SYNC0没有脉冲时先查这里
+    0x0982 = 0x03E8  SYNC脉宽，1000 x 10ns = 10us
+    0x0152 = 0x0000
 
-  TODO: vendor ID 0x1337 is the placeholder used by the SOES examples.
+  TODO: 厂商ID 0x1337是SOES例程的占位值，量产前必须改
 -->
 <EtherCATInfo xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="EtherCATInfo.xsd" Version="1.6">
   <Vendor>
@@ -26,15 +26,15 @@
   <Descriptions>
     <Groups>
       <Group>
-        <Type>MotorBridge</Type>
-        <Name LcId="1033">Motor Bridge</Name>
+        <Type>STM32F407_LAN9252</Type>
+        <Name LcId="1033">STM32F407 LAN9252</Name>
       </Group>
     </Groups>
     <Devices>
       <Device Physics="YY">
-        <Type ProductCode="#x0000F407" RevisionNo="#x00000001">STM32F407_LAN9252_MotorBridge</Type>
-        <Name LcId="1033">STM32F407 LAN9252 Motor Bridge</Name>
-        <GroupType>MotorBridge</GroupType>
+        <Type ProductCode="#x0000F407" RevisionNo="#x00000002">STM32F407_LAN9252</Type>
+        <Name LcId="1033">STM32F407 LAN9252 EtherCAT Slave</Name>
+        <GroupType>STM32F407_LAN9252</GroupType>
         <Fmmu>Outputs</Fmmu>
         <Fmmu>Inputs</Fmmu>
         <Fmmu>MBoxState</Fmmu>
@@ -44,84 +44,98 @@
         <Sm StartAddress="#x1180" ControlByte="#x20" Enable="1">Inputs</Sm>
         <RxPdo Fixed="true" Mandatory="true" Sm="2">
           <Index>#x1600</Index>
-          <Name>Command</Name>
+          <Name>Motor Command</Name>
           <Entry>
             <Index>#x7000</Index>
             <SubIndex>1</SubIndex>
+            <BitLen>16</BitLen>
+            <Name>TargetState</Name>
+            <DataType>UINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x7000</Index>
+            <SubIndex>2</SubIndex>
             <BitLen>16</BitLen>
             <Name>ControlWord</Name>
             <DataType>UINT</DataType>
           </Entry>
           <Entry>
             <Index>#x7000</Index>
-            <SubIndex>2</SubIndex>
+            <SubIndex>3</SubIndex>
             <BitLen>32</BitLen>
             <Name>TargetPosition</Name>
             <DataType>REAL</DataType>
           </Entry>
           <Entry>
             <Index>#x7000</Index>
-            <SubIndex>3</SubIndex>
+            <SubIndex>4</SubIndex>
             <BitLen>32</BitLen>
             <Name>TargetVelocity</Name>
             <DataType>REAL</DataType>
           </Entry>
           <Entry>
             <Index>#x7000</Index>
-            <SubIndex>4</SubIndex>
+            <SubIndex>5</SubIndex>
             <BitLen>32</BitLen>
             <Name>TargetTorque</Name>
+            <DataType>REAL</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x7000</Index>
+            <SubIndex>6</SubIndex>
+            <BitLen>32</BitLen>
+            <Name>MitSpring</Name>
+            <DataType>REAL</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x7000</Index>
+            <SubIndex>7</SubIndex>
+            <BitLen>32</BitLen>
+            <Name>MitDamper</Name>
             <DataType>REAL</DataType>
           </Entry>
         </RxPdo>
         <TxPdo Fixed="true" Mandatory="true" Sm="3">
           <Index>#x1A00</Index>
-          <Name>Feedback</Name>
+          <Name>Motor Feedback</Name>
           <Entry>
             <Index>#x6000</Index>
             <SubIndex>1</SubIndex>
             <BitLen>16</BitLen>
-            <Name>StatusWord</Name>
+            <Name>MotorState</Name>
             <DataType>UINT</DataType>
           </Entry>
           <Entry>
             <Index>#x6000</Index>
             <SubIndex>2</SubIndex>
-            <BitLen>8</BitLen>
-            <Name>MotorState</Name>
-            <DataType>USINT</DataType>
+            <BitLen>16</BitLen>
+            <Name>Sync0Counter</Name>
+            <DataType>UINT</DataType>
           </Entry>
           <Entry>
             <Index>#x6000</Index>
             <SubIndex>3</SubIndex>
-            <BitLen>8</BitLen>
-            <Name>FeedbackCounter</Name>
-            <DataType>USINT</DataType>
-          </Entry>
-          <Entry>
-            <Index>#x6000</Index>
-            <SubIndex>4</SubIndex>
             <BitLen>32</BitLen>
             <Name>MotorError</Name>
             <DataType>UDINT</DataType>
           </Entry>
           <Entry>
             <Index>#x6000</Index>
-            <SubIndex>5</SubIndex>
+            <SubIndex>4</SubIndex>
             <BitLen>32</BitLen>
             <Name>ActualPosition</Name>
             <DataType>REAL</DataType>
           </Entry>
           <Entry>
             <Index>#x6000</Index>
-            <SubIndex>6</SubIndex>
+            <SubIndex>5</SubIndex>
             <BitLen>32</BitLen>
             <Name>ActualVelocity</Name>
             <DataType>REAL</DataType>
           </Entry>
           <Entry>
             <Index>#x6000</Index>
-            <SubIndex>7</SubIndex>
+            <SubIndex>6</SubIndex>
             <BitLen>32</BitLen>
             <Name>ActualTorque</Name>
             <DataType>REAL</DataType>
@@ -130,12 +144,8 @@
         <Mailbox DataLinkLayer="true">
           <CoE SdoInfo="true" PdoAssign="false" PdoConfig="false" CompleteAccess="false"/>
         </Mailbox>
+        <!-- 只支持DC：电机指令只在SYNC0时刻执行，不激活DC进不了SAFEOP -->
         <Dc>
-          <OpMode>
-            <Name>SM-Synchron</Name>
-            <Desc>SM-Synchron (SM2 event)</Desc>
-            <AssignActivate>#x0000</AssignActivate>
-          </OpMode>
           <OpMode>
             <Name>DC</Name>
             <Desc>DC-Synchron (SYNC0)</Desc>
